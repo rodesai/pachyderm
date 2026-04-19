@@ -21,7 +21,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
-- [>] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2] (owner: worker-1, branch: recall/ingestion-sessions-wiring) — unblocked 2026-04-19 via decisions.md "opendata-ingest consumed as a git dep against main"
+- [R] M1-3 Ingestion Service `POST /v1/sessions` → `RecallIngestor` trait + MockIngestor wiring (§3.4) [depends: M1-2, M0-2] (owner: worker-1, branch: recall/ingestion-sessions-wiring) — **partial delivery**: trait seam + handler + 7 tests land; real `opendata_ingest::Ingestor` wiring deferred to M1-3b pending toolchain decision (see state/blocked.md).
+- [ ] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait [depends: M1-3, toolchain ≥ 1.85] — one new file `ingestion-service/src/opendata_ingestor.rs` + one-line swap in `lib.rs::router`
 - [ ] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3]
 - [ ] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1]
 - [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
