@@ -13,15 +13,15 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1, merged 2026-04-19 @ a646277)
 - [x] M0-2 JSON Schema validator + ULID helper crate (§3.1) (owner: worker-1, branch: recall/schema-validator-crate, merged 2026-04-19 @ e8e3d23)
 - [x] M0-3 `recall init` subcommand (§3.7) (owner: worker-1, branch: recall/cli-init, merged 2026-04-19 @ 85bb1f7)
-- [R] M0-4 `recall log` subcommand (§3.7) [depends: M0-3] (owner: worker-1, branch: recall/cli-log)
-- [ ] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-3]
-- [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-3]
+- [x] M0-4 `recall log` subcommand (§3.7) (owner: worker-1, branch: recall/cli-log, merged 2026-04-19 @ bf62c7a)
+- [>] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-3] (owner: worker-1, branch: recall/cli-summarize)
+- [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5]
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
-- [ ] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2, upstream: opendata-ingest publish status]
+- [ ] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2, **blocked-on-upstream**: opendata-ingest crate publish status — see `state/blocked.md`]
 - [ ] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3]
 - [ ] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1]
 - [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
@@ -35,7 +35,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5]
 
 ## M3 — Query Service + `recall query`
-- [R] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) [depends: M0-0] (owner: worker-2, branch: recall/query-service-skeleton)
+- [x] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) (owner: worker-2, branch: recall/query-service-skeleton, merged 2026-04-19 @ 500104d)
 - [ ] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) [depends: M3-1, M2-3]
 - [ ] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) [depends: M3-1, M2-4]
 - [ ] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3]
@@ -43,9 +43,11 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M3-6 `recall query` CLI (§3.7) [depends: M3-4]
 
 ## M4 — GitHub issue poller
-- [R] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) [depends: M0-0] (owner: worker-3, branch: recall/issue-poller)
-- [ ] M4-2 `POST /v1/issues` endpoint in Ingestion Service (§3.4) [depends: M1-3]
-- [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2]
+- [x] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) (owner: worker-3, branch: recall/issue-poller, merged 2026-04-19 @ 907da1f)
+- [>] M4-1a `GithubClient` `Debug` impl must redact `token` (follow-up from M4-1 review) (owner: worker-2, branch: recall/github-client-debug-redact)
+- [>] M4-2a `POST /v1/issues` endpoint skeleton in Ingestion Service (stub + request types, 501 until M1-3 lands the `Ingestor::ingest` wiring) (§3.4) [depends: M1-2] (owner: worker-3, branch: recall/ingestion-issues-stub)
+- [ ] M4-2b `POST /v1/issues` full wiring → `Ingestor::ingest` (§3.4) [depends: M4-2a, M1-3]
+- [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
 
 ## M5 — Dogfood
 - [ ] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) [depends: M0-3, M0-4, M0-5, M0-6]
