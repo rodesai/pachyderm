@@ -3,11 +3,12 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::init::{self, InitArgs};
+use crate::commands::log::{self, LogArgs};
 
 /// `recall` — CLI for managing agent session artifacts.
 ///
-/// Subcommands are added in later PRs (M0-4 `log`, M0-5 `summarize`,
-/// M0-6 `link-commits`). Today the only variant is [`Command::Init`].
+/// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 adds
+/// `log`; M0-5 `summarize` and M0-6 `link-commits` come next.
 #[derive(Debug, Parser)]
 #[command(
     name = "recall",
@@ -25,11 +26,16 @@ pub enum Command {
     /// `metadata.json` and empty prompt/log/summary stubs.
     #[command(about = "Initialize a new agent session directory")]
     Init(InitArgs),
+
+    /// Append a timestamped message to a session's `log.md`.
+    #[command(about = "Append a message to a session's log.md")]
+    Log(LogArgs),
 }
 
 /// Dispatch a parsed CLI invocation to the appropriate subcommand.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Init(args) => init::run(args),
+        Command::Log(args) => log::run(args),
     }
 }

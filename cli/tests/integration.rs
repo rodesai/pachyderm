@@ -12,6 +12,17 @@ use std::process::Command;
 use recall_cli::session::{create, InitPlan};
 use recall_schema::{validate_session_metadata_bytes, SessionMetadata};
 
+/// Run `recall init` inside `cwd` and return the created session dir path.
+fn recall_init(cwd: &Path) -> PathBuf {
+    let out = run_recall(cwd, &["init"]);
+    assert!(
+        out.status.success(),
+        "recall init failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 /// Path to the compiled `recall` binary (set by cargo when building tests).
 fn recall_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_recall"))
@@ -218,5 +229,153 @@ fn should_reject_duplicate_session_dir() {
     assert!(
         msg.contains("already exists"),
         "error should flag collision: {msg}"
+    );
+}
+
+// ────────────────────────────── `recall log` ──────────────────────────────
+
+#[test]
+fn should_append_via_recall_log_with_explicit_session() {
+    // given: an initialized session
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let ulid = session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // when: we run `recall log --session <ulid> "hello world"`
+    let output = run_recall(tmp.path(), &["log", "--session", &ulid, "hello world"]);
+
+    // then: success, stdout is the session dir, log.md contains the message
+    // and a `## YYYY-...Z` timestamp header
+    assert!(
+        output.status.success(),
+        "recall log failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), session_dir.to_string_lossy());
+
+    let log = fs::read_to_string(session_dir.join("log.md")).expect("read log.md");
+    assert!(log.contains("hello world"), "log missing message: {log}");
+    // A level-2 heading with an ISO-8601 UTC timestamp looks like
+    // `## 2026-04-19T17:00:00Z`.
+    let has_header = log.lines().any(|line| {
+        line.starts_with("## ") && line.ends_with('Z') && line.contains('T') && line.contains('-')
+    });
+    assert!(has_header, "log missing ISO-8601 timestamp header: {log}");
+}
+
+#[test]
+fn should_append_via_recall_log_with_most_recent_fallback() {
+    // given: two initialized sessions, created back-to-back. The second one
+    // is more recent by both ULID time and mtime.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _first = recall_init(tmp.path());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = recall_init(tmp.path());
+
+    // when: we run `recall log "fallback pick"` with no --session
+    let output = run_recall(tmp.path(), &["log", "fallback pick"]);
+
+    // then: success, the message lands in the newer session's log.md
+    assert!(
+        output.status.success(),
+        "recall log failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), second.to_string_lossy());
+    let log = fs::read_to_string(second.join("log.md")).expect("read");
+    assert!(log.contains("fallback pick"));
+}
+
+#[test]
+fn should_reject_when_no_sessions_exist() {
+    // given: a git repo with no `.agent-sessions/` directory at all
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+
+    // when: we run `recall log "orphan"`
+    let output = run_recall(tmp.path(), &["log", "orphan"]);
+
+    // then: non-zero exit, stderr mentions the missing sessions
+    assert!(
+        !output.status.success(),
+        "recall log must fail when no sessions exist"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("session") || stderr.contains("no "),
+        "error should mention sessions: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_reject_when_both_message_and_file_given() {
+    // given: an initialized session + a file to read from
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _session = recall_init(tmp.path());
+    let msg_file = tmp.path().join("msg.txt");
+    fs::write(&msg_file, "from a file").expect("write msg file");
+
+    // when: we pass both the positional arg and `--file`
+    let output = run_recall(
+        tmp.path(),
+        &[
+            "log",
+            "inline",
+            "--file",
+            msg_file.to_str().expect("utf8 path"),
+        ],
+    );
+
+    // then: clap's ArgGroup rejects the invocation before we even resolve
+    // the session
+    assert!(
+        !output.status.success(),
+        "recall log must reject mutually-exclusive args"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used")
+            || stderr.contains("conflict")
+            || stderr.contains("the argument"),
+        "clap should flag the conflict: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_append_from_file_flag() {
+    // given: an initialized session + a file on disk whose contents we want
+    // to append verbatim
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let msg_path = tmp.path().join("note.md");
+    let body = "multi-line\nlog entry\nfrom --file\n";
+    fs::write(&msg_path, body).expect("write note");
+
+    // when: we run `recall log --file note.md`
+    let output = run_recall(
+        tmp.path(),
+        &["log", "--file", msg_path.to_str().expect("utf8")],
+    );
+
+    // then: success + file contents appear in log.md
+    assert!(
+        output.status.success(),
+        "recall log --file failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(session_dir.join("log.md")).expect("read");
+    assert!(
+        log.contains("multi-line\nlog entry\nfrom --file"),
+        "file body must appear verbatim in log.md: {log}"
     );
 }

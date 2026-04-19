@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS8V1WR1CGGRPNMQRSXY2VF0",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T17:30:00Z",
+  "finished_at": "2026-04-19T17:45:00Z",
+  "commit_shas": ["7348113"],
+  "parent_session_id": "01JS8R4RCHW4TKN5QMPR6BV1AX",
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/cli-log",
+  "tags": ["worker-1", "phase-1", "m0-4"],
+  "ingested": false
+}
