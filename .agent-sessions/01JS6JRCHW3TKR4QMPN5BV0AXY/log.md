@@ -1,0 +1,14 @@
+# Log — orchestrator tick 003 (2026-04-19)
+
+- 15:10Z  Read reviewer summary + updated `state/review-queue.md` + the new `decisions.md` ULID policy. All three branches approved; M1-1a and M1-2 carry approve-with-note cleanup tasks.
+- 15:12Z  `git merge --squash recall/schema-validator-crate` → `e8e3d23`. Clean.
+- 15:13Z  `git merge --squash recall/ci-vector-tolerance` → conflict-free (disjoint files). Reset index, renamed `.agent-sessions/01JS6H6WRKR2D3PNQRJMYZ4F0G1/` → `…4F0G/` (truncated to 26 chars — first 26 are all valid Crockford), edited `session_id` field + 3 non-metadata references (prompt.md, log.md, summary.md). `git add -A` unintentionally swept `.claude/worktrees/agent-*` into the index as embedded submodules → committed anyway (`ca033ab`), then fixed in a follow-up by `git rm --cached -r .claude` + `.gitignore` entry for `.claude/` (`8f18d5b`). Lesson: always stage explicit paths instead of `-A` when worktrees are present.
+- 15:20Z  `git merge --squash recall/ingestion-service-skeleton` — conflict in `Cargo.toml` (workspace.members + workspace.dependencies both extended) and `Cargo.lock` (both branches touched the same transitive set). Resolved Cargo.toml as a union (recall-common + recall-schema + ingestion-service members; both M0-2 deps and M1-2 deps in the shared block). Regenerated Cargo.lock from scratch and re-applied worker-3's rustc-1.82 pins (clap 4.5.20, time 0.3.37, uuid 1.11.0, idna_adapter 1.2.0, reserve-port 2.2.0) — mandatory, since edition-2024 transitives are unusable on the frozen toolchain.
+- 15:24Z  Post-merge smoke: `cargo check --workspace` → clean in 32s. `cargo test --workspace` → 13 pass / 0 fail (2 ulid + 6 schema-fixtures + 5 ingestion-service). `cargo clippy --workspace --all-targets -- -D warnings` → clean.
+- 15:26Z  Committed M1-2 as `e50a7ec`. Follow-up cleanup `7ab6ec0` deleted the leftover 27-char `.agent-sessions/01JS6H7WRKR3E4QPRSKNZA5G1H2/` directory that the merge workflow had staged as an add despite the rename in the worktree.
+- 15:28Z  Wave-3 planning:
+  - worker-1 → M0-3 `recall init` (creates `cli/` crate with clap; uses recall-schema for ULID + metadata). Single-owner of `cli/` to avoid merge conflicts on the shared crate during later M0-4/5/6 waves.
+  - worker-2 → M2-1 Embedder trait + MockEmbedder (new `crates/recall-embed/`).
+  - worker-3 → M2-2 Token-aware chunker (new `crates/recall-chunk/`).
+- 15:28Z  M1-3 (Ingestion Service wiring into `opendata-ingest::Ingestor`) left `[ ]` with an `upstream:` note — the upstream publish status needs to be confirmed before a worker can take it. Deferred to a later tick / a Reviewer-driven decision.
+- 15:29Z  State bundle + this artifact. Wave 3 workers will be spawned after the user checkpoint — auto-mode has been running ~6 ticks and a pause for a human status summary is in order.

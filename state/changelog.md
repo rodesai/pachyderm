@@ -10,3 +10,6 @@ sandbox has no `gh` CLI and no authenticated remote.
 2026-04-19 M0-0 recall/bootstrap-cargo-workspace@0d86543 — Cargo workspace manifest (resolver=2, toolchain 1.82.0, shared [workspace.dependencies]), placeholder recall-common crate, CLAUDE.md conventions, .gitignore, rust-toolchain.toml
 2026-04-19 M0-1 recall/schema-session-v1@a646277 — Draft 2020-12 JSON Schema for session metadata + 5 validation fixtures (2 valid, 3 invalid) + README
 2026-04-19 M1-1 recall/compose-skeleton@534bfe8 — docker-compose.yml (minio + buckets init + dynamodb-local + opendata-vector placeholder) + .env.example + ci.yml (rust + compose-smoke jobs, no cloud creds)
+2026-04-19 M0-2 recall/schema-validator-crate@e8e3d23 — crates/recall-schema with jsonschema-backed validate_session_metadata_bytes, SessionMetadata struct, ULID helpers; 8 tests green
+2026-04-19 M1-1a recall/ci-vector-tolerance@ca033ab — ci.yml compose-smoke wait loop gates only minio/dynamodb; opendata-vector check moved to a continue-on-error step until M2-3
+2026-04-19 M1-2 recall/ingestion-service-skeleton@e50a7ec — ingestion-service/ crate (axum 0.7 + /healthz + bearer-auth middleware with subtle constant-time + 501 stub for /v1/sessions); 5 integration tests green; Cargo.lock pinned for rustc 1.82 compat
