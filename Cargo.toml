@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["cli", "crates/recall-common", "crates/recall-schema", "ingestion-service"]
+members = [
+    "cli",
+    "crates/recall-chunk",
+    "crates/recall-common",
+    "crates/recall-schema",
+    "ingestion-service",
+]
 
 [workspace.package]
 edition = "2021"
@@ -39,3 +45,4 @@ hyper = "1"
 subtle = "2.5"
 clap = { version = "4", features = ["derive", "env"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+tiktoken-rs = "0.5"

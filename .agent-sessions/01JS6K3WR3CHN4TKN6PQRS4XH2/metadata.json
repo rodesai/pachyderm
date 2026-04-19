@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS6K3WR3CHN4TKN6PQRS4XH2",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T16:00:00Z",
+  "finished_at": "2026-04-19T16:45:00Z",
+  "commit_shas": ["b27ff4b"],
+  "parent_session_id": null,
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/chunker",
+  "tags": ["worker-3", "phase-1", "m2-2"],
+  "ingested": false
+}

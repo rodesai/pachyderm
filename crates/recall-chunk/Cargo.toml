@@ -1,0 +1,20 @@
+[package]
+name = "recall-chunk"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+recall-common = { path = "../recall-common" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tiktoken-rs = { workspace = true }
+tracing = { workspace = true }
