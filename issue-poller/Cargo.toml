@@ -30,9 +30,6 @@ time = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
-# Pinned to 0.6.2 (not the latest 0.6.5) because 0.6.5's manifest requires
-# the `edition2024` Cargo feature, which is not stable in cargo 1.82 (per
-# `rust-toolchain.toml`). Bump when the toolchain moves to >= 1.85.
-wiremock = "=0.6.2"
+wiremock = "0.6"
 tempfile = "3"
 tokio = { workspace = true }

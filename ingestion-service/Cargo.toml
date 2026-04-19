@@ -35,10 +35,8 @@ time = { workspace = true }
 async-trait = { workspace = true }
 recall-schema = { path = "../crates/recall-schema" }
 # opendata-ingest is a declared workspace dep but NOT wired into `[dependencies]`
-# here yet — see state/blocked.md entry dated 2026-04-19 re: edition2024 /
-# Rust 1.85 requirement. The `RecallIngestor` trait + `MockIngestor` / handler
-# land now so the concrete `OpendataIngestor` is a drop-in once the toolchain
-# lifts.
+# here yet — wiring lands in M1-3b as a drop-in `OpendataIngestor` behind
+# the existing `RecallIngestor` trait.
 
 # NOTE: axum-test 17.x requires axum 0.8; we pin to 16.x to stay compatible
 # with our `axum = "0.7"` workspace dep. Bump both in lockstep in a later

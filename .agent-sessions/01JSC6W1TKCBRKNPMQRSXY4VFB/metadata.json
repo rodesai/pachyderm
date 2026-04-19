@@ -1,0 +1,16 @@
+{
+  "session_id": "01JSC6W1TKCBRKNPMQRSXY4VFB",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T21:41:28Z",
+  "commit_shas": [],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/toolchain-bump-185",
+  "tags": [
+    "worker-1",
+    "phase-1",
+    "m0-7"
+  ],
+  "ingested": false
+}

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "cli",
     "crates/recall-chunk",
@@ -13,7 +13,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rodesai/pachyderm"
 
@@ -40,7 +40,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 jsonschema = "0.18"
-once_cell = "1"
 axum = "0.7"
 tower = "0.5"
 tower-http = { version = "0.5", features = ["trace"] }
@@ -53,11 +52,7 @@ async-trait = "0.1"
 sha2 = "0.10"
 rand = "0.8"
 rand_chacha = "0.3"
-# Pinned to 0.11 (not 0.12) because rustc/cargo 1.82 (per
-# `rust-toolchain.toml`) doesn't yet stabilize the `edition2024` Cargo feature
-# that reqwest 0.12's transitive deps (notably `indexmap` 2.14) now require.
-# Bump to 0.12 in the same PR that lifts the toolchain to >= 1.85.
 # rustls-tls only — we deliberately avoid native-tls / system OpenSSL.
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 opendata-ingest = { git = "https://github.com/opendata-oss/opendata.git", branch = "main" }
 

@@ -27,12 +27,9 @@ const AXUM_BODY_LIMIT: usize = MAX_SESSION_TARBALL_BYTES + 4 * 1024;
 /// Build a router using the shared secret from `RECALL_INGESTION_AUTH_SECRET`
 /// and the default repo slug from `RECALL_INGESTION_REPO_DEFAULT`.
 ///
-/// Phase-1 note: the concrete `opendata_ingest::Ingestor` can't be wired
-/// yet — the upstream crate requires `edition = "2024"` which needs Rust
-/// ≥ 1.85, and our toolchain is pinned at 1.82.0 (`rust-toolchain.toml`).
-/// The handler is trait-plumbed on `Arc<dyn RecallIngestor>`; until the
-/// toolchain lifts, the binary wires a [`MockIngestor`] that records
-/// every call but does not persist. See `state/blocked.md`.
+/// Phase-1 note: the handler is trait-plumbed on `Arc<dyn RecallIngestor>`;
+/// the binary currently wires a [`MockIngestor`] that records every call but
+/// does not persist. M1-3b will swap in the real `OpendataIngestor`.
 ///
 /// Panics if a mandatory env var is unset — the binary entrypoint is
 /// expected to call this only after verifying the process is configured.

@@ -5,6 +5,7 @@
 //! filesystem work. Split this way, the IO-heavy path is easy to drive from
 //! integration tests, and the subcommand modules stay small.
 
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -283,10 +284,8 @@ fn render_summary(log_text: &str, now_iso: &str) -> String {
     }
 
     let mut out = header;
-    out.push_str(&format!(
-        "Session covered {} logged events:\n\n",
-        sections.len()
-    ));
+    writeln!(out, "Session covered {} logged events:\n", sections.len())
+        .expect("write to String never fails");
     for bullet in sections.iter().flatten() {
         out.push_str("- ");
         out.push_str(bullet);

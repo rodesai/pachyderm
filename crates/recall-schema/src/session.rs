@@ -1,7 +1,8 @@
 //! Session-metadata struct + JSON Schema validator for `schemas/session.v1.json`.
 
+use std::sync::LazyLock;
+
 use jsonschema::JSONSchema;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -17,7 +18,7 @@ pub const EMBEDDED_SCHEMA: &str = include_str!("../../../schemas/session.v1.json
 ///
 /// `expect` is acceptable here: the schema is embedded at compile time and a
 /// malformed schema would be a build-time bug, not a runtime input error.
-static COMPILED_SCHEMA: Lazy<JSONSchema> = Lazy::new(|| {
+static COMPILED_SCHEMA: LazyLock<JSONSchema> = LazyLock::new(|| {
     let value: Value =
         serde_json::from_str(EMBEDDED_SCHEMA).expect("embedded session.v1.json must parse as JSON");
     JSONSchema::compile(&value).expect("embedded session.v1.json must compile as JSON Schema")

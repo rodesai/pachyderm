@@ -346,7 +346,7 @@ mod tests {
         _mutex: std::sync::MutexGuard<'a, ()>,
     }
 
-    impl<'a> CwdGuard<'a> {
+    impl CwdGuard<'_> {
         fn enter(target: &Path) -> Self {
             let mutex = CWD_GUARD
                 .lock()

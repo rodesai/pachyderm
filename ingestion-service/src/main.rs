@@ -24,14 +24,10 @@ async fn main() -> anyhow::Result<()> {
         .context("RECALL_INGESTION_PORT must be a valid u16")?
         .unwrap_or(8080);
 
-    // Phase-1 note: `router()` currently wires a `MockIngestor` rather than
-    // the real `opendata_ingest::Ingestor` because the upstream crate
-    // requires `edition = "2024"` (Rust ≥ 1.85) and our toolchain is
-    // pinned at 1.82.0. The concrete `OpendataIngestor` lands as a drop-in
-    // follow-up once the toolchain bump is approved. See `state/blocked.md`.
+    // `router()` currently wires a `MockIngestor`; the real
+    // `OpendataIngestor` lands in M1-3b as a drop-in replacement.
     tracing::warn!(
-        "ingestion-service: starting with MockIngestor (opendata-ingest wiring \
-         blocked on edition2024 — see state/blocked.md)"
+        "ingestion-service: starting with MockIngestor (opendata-ingest wire-up pending M1-3b)"
     );
 
     let addr = format!("0.0.0.0:{port}");

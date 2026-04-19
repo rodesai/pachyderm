@@ -1,6 +1,8 @@
 //! End-to-end invariants for `chunk_document` against a realistic
 //! multi-kb `log.md`-shaped body.
 
+use std::fmt::Write as _;
+
 use recall_chunk::{chunk_document, for_source, Tokenizer};
 use recall_common::ChunkSource;
 
@@ -8,12 +10,14 @@ fn synthetic_log(lines: usize) -> String {
     let mut s = String::new();
     for i in 0..lines {
         // Shape ~ the mixture of timestamps, tool names, and prose a real log has.
-        s.push_str(&format!(
+        writeln!(
+            &mut s,
             "[2026-04-19T15:{:02}:{:02}Z] tool_call=edit path=src/foo_{i}.rs result=ok \
-             notes=\"ran cargo test, 2 failures converted to passes; chunking logic stable\" \n",
+             notes=\"ran cargo test, 2 failures converted to passes; chunking logic stable\" ",
             (i / 60) % 60,
             i % 60,
-        ));
+        )
+        .expect("write to String never fails");
     }
     s
 }
