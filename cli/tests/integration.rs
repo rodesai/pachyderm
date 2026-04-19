@@ -484,3 +484,217 @@ fn should_resolve_latest_session_when_session_flag_omitted() {
         "bullet for the entry: {summary}"
     );
 }
+
+// ────────────────────────── `recall link-commits` ──────────────────────────
+
+/// Write a tracked file in `dir` and return `git`'s resulting HEAD SHA.
+fn commit_change(dir: &Path, filename: &str, body: &str, msg: &str) -> String {
+    fs::write(dir.join(filename), body).expect("write file");
+    run_git(dir, &["add", filename]);
+    run_git(dir, &["commit", "-m", msg]);
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .expect("spawn git rev-parse");
+    assert!(out.status.success(), "git rev-parse HEAD failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn should_stamp_explicit_shas_via_cli() {
+    // given: an initialized session
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let ulid = session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // when: we run `recall link-commits <sha1> <sha2> --session <ulid>`
+    let sha_a = "abcdef1234567890abcdef1234567890abcdef12";
+    let sha_b = "1234567890abcdef1234567890abcdef12345678";
+    let output = run_recall(
+        tmp.path(),
+        &["link-commits", sha_a, sha_b, "--session", &ulid],
+    );
+
+    // then: success, stdout is the session dir, and metadata.commit_shas is
+    // exactly [sha_a, sha_b] (argv order preserved, replace mode)
+    assert!(
+        output.status.success(),
+        "recall link-commits failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), session_dir.to_string_lossy());
+
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read metadata");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema");
+    assert_eq!(meta.commit_shas, vec![sha_a.to_owned(), sha_b.to_owned()]);
+}
+
+#[test]
+fn should_stamp_commits_since_init_when_no_shas_given() {
+    // given: an initialized session, then two real commits made AFTER the
+    // session's `started_at` timestamp. We insert a one-second sleep to make
+    // sure the commit times strictly exceed the truncated-to-seconds
+    // `started_at` value `recall init` wrote.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let sha_first = commit_change(tmp.path(), "one.txt", "1\n", "first change");
+    let sha_second = commit_change(tmp.path(), "two.txt", "2\n", "second change");
+
+    // when: we run `recall link-commits` with no positional SHAs
+    let output = run_recall(tmp.path(), &["link-commits"]);
+
+    // then: success, and metadata.commit_shas lists both SHAs (newest first
+    // per `git log`'s default ordering — we assert presence without pinning
+    // order)
+    assert!(
+        output.status.success(),
+        "recall link-commits failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read metadata");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema");
+    assert!(
+        meta.commit_shas.contains(&sha_first),
+        "missing first sha {sha_first}: {:?}",
+        meta.commit_shas
+    );
+    assert!(
+        meta.commit_shas.contains(&sha_second),
+        "missing second sha {sha_second}: {:?}",
+        meta.commit_shas
+    );
+    // git log is newest-first by default; link-commits replaces wholesale.
+    assert_eq!(
+        meta.commit_shas.first().map(String::as_str),
+        Some(sha_second.as_str()),
+        "newest commit must come first: {:?}",
+        meta.commit_shas
+    );
+}
+
+#[test]
+fn should_validate_sha_format_and_reject_bad_input() {
+    // given: an initialized session
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _session = recall_init(tmp.path());
+
+    // when: we run `recall link-commits abc12` (5 chars, below the 7-char min)
+    let output = run_recall(tmp.path(), &["link-commits", "abc12"]);
+
+    // then: non-zero exit + stderr cites the pattern
+    assert!(
+        !output.status.success(),
+        "recall link-commits must reject too-short SHA"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[0-9a-f]") || stderr.contains("7,40"),
+        "error should cite the SHA pattern: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_link_commits_resolve_latest_session_when_session_flag_omitted() {
+    // given: two initialized sessions with an mtime gap. The second is the
+    // intended target because it has the later mtime.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let first = recall_init(tmp.path());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = recall_init(tmp.path());
+
+    // when: we run `recall link-commits <sha>` with no --session
+    let sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let output = run_recall(tmp.path(), &["link-commits", sha]);
+
+    // then: success, stdout is the SECOND session dir, and only its metadata
+    // got stamped
+    assert!(
+        output.status.success(),
+        "recall link-commits failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), second.to_string_lossy());
+
+    let bytes_second = fs::read(second.join("metadata.json")).expect("read second");
+    let meta_second = validate_session_metadata_bytes(&bytes_second).expect("schema");
+    assert_eq!(meta_second.commit_shas, vec![sha.to_owned()]);
+
+    let bytes_first = fs::read(first.join("metadata.json")).expect("read first");
+    let meta_first = validate_session_metadata_bytes(&bytes_first).expect("schema");
+    assert!(
+        meta_first.commit_shas.is_empty(),
+        "older session must be untouched: {:?}",
+        meta_first.commit_shas
+    );
+}
+
+#[test]
+fn should_round_trip_through_recall_schema_validator_after_stamp() {
+    // given: an initialized session that we'll stamp with a mix of explicit
+    // SHAs (replace-mode), then a second stamp with --append
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let ulid = session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // first pass: replace with two SHAs
+    let sha_a = "abcdef1234567890abcdef1234567890abcdef12";
+    let sha_b = "1234567890abcdef1234567890abcdef12345678";
+    let out_replace = run_recall(
+        tmp.path(),
+        &["link-commits", sha_a, sha_b, "--session", &ulid],
+    );
+    assert!(
+        out_replace.status.success(),
+        "replace stamp failed: stderr={}",
+        String::from_utf8_lossy(&out_replace.stderr)
+    );
+
+    // re-read + re-validate after first stamp
+    let bytes_1 = fs::read(session_dir.join("metadata.json")).expect("read 1");
+    let meta_1 = validate_session_metadata_bytes(&bytes_1).expect("schema 1");
+    assert_eq!(meta_1.commit_shas, vec![sha_a.to_owned(), sha_b.to_owned()]);
+
+    // second pass: append a fresh SHA + the already-present sha_a (dedup)
+    let sha_c = "fedcba9876543210fedcba9876543210fedcba98";
+    let out_append = run_recall(
+        tmp.path(),
+        &["link-commits", sha_c, sha_a, "--append", "--session", &ulid],
+    );
+    assert!(
+        out_append.status.success(),
+        "append stamp failed: stderr={}",
+        String::from_utf8_lossy(&out_append.stderr)
+    );
+
+    // then: re-validate — existing order retained, sha_c appended, sha_a not
+    // duplicated
+    let bytes_2 = fs::read(session_dir.join("metadata.json")).expect("read 2");
+    let meta_2 = validate_session_metadata_bytes(&bytes_2).expect("schema 2");
+    assert_eq!(
+        meta_2.commit_shas,
+        vec![sha_a.to_owned(), sha_b.to_owned(), sha_c.to_owned()]
+    );
+
+    // ...and no leftover .tmp file from the atomic write pattern
+    assert!(
+        !session_dir.join("metadata.json.tmp").exists(),
+        "atomic-write tmp file must be cleaned up on success"
+    );
+}

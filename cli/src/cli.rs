@@ -3,13 +3,14 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::init::{self, InitArgs};
+use crate::commands::link_commits::{self, LinkCommitsArgs};
 use crate::commands::log::{self, LogArgs};
 use crate::commands::summarize::{self, SummarizeArgs};
 
 /// `recall` — CLI for managing agent session artifacts.
 ///
 /// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 added
-/// `log`, M0-5 adds `summarize`; M0-6 `link-commits` comes next.
+/// `log`, M0-5 added `summarize`; M0-6 lands `link-commits`.
 #[derive(Debug, Parser)]
 #[command(
     name = "recall",
@@ -36,6 +37,15 @@ pub enum Command {
     /// is a future task; the `--from-log` flag is required today.
     #[command(about = "Draft summary.md from log.md")]
     Summarize(SummarizeArgs),
+
+    /// Stamp git commit SHAs into a session's `metadata.json.commit_shas`.
+    /// Defaults to `git log --since=<metadata.started_at>` when no SHAs are
+    /// given; replaces the list wholesale unless `--append` is passed.
+    #[command(
+        name = "link-commits",
+        about = "Stamp git commit SHAs into metadata.json"
+    )]
+    LinkCommits(LinkCommitsArgs),
 }
 
 /// Dispatch a parsed CLI invocation to the appropriate subcommand.
@@ -44,5 +54,6 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Init(args) => init::run(args),
         Command::Log(args) => log::run(args),
         Command::Summarize(args) => summarize::run(args),
+        Command::LinkCommits(args) => link_commits::run(args),
     }
 }

@@ -14,6 +14,18 @@ use recall_schema::{parse_ulid, validate_session_metadata_bytes, SessionMetadata
 use time::format_description::well_known::iso8601;
 use time::OffsetDateTime;
 
+/// Regex-equivalent check for the schema's `commit_sha` `$def`:
+/// `^[0-9a-f]{7,40}$`. Kept as a tiny hand-rolled check to avoid pulling in a
+/// regex dep for a three-line constraint.
+pub(crate) fn is_valid_commit_sha(s: &str) -> bool {
+    let len = s.len();
+    if !(7..=40).contains(&len) {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Stub contents for the prompt.md file created at session init.
 const PROMPT_STUB: &str = "# Initial prompt\n";
 /// Stub contents for the log.md file.
@@ -346,6 +358,89 @@ fn is_timestamp_heading(line: &str) -> bool {
         && bytes[19] == b'Z'
 }
 
+/// Replace or extend the target session's `metadata.commit_shas` with
+/// `new_shas`, then atomically rewrite `metadata.json`.
+///
+/// - When `append` is `false`, the new list replaces the existing one wholesale
+///   in the given order (caller's responsibility: the CLI uses argv order or
+///   `git log` reverse-chronological order — git log is newest-first, so the
+///   resulting list is newest-first too).
+/// - When `append` is `true`, existing SHAs keep their positions and any
+///   `new_shas` not already present are appended in order.
+///
+/// Re-validates the resulting `SessionMetadata` against the frozen schema
+/// before writing; a malformed SHA bypassing the CLI's validator will be
+/// caught here. Writes atomically: serialize to pretty JSON, write
+/// `metadata.json.tmp`, `rename(2)` over `metadata.json`. Returns the session
+/// directory path on success.
+pub fn stamp_commit_shas(
+    session_dir: &Path,
+    new_shas: &[String],
+    append: bool,
+) -> anyhow::Result<PathBuf> {
+    let metadata_path = session_dir.join("metadata.json");
+    let bytes =
+        fs::read(&metadata_path).with_context(|| format!("read {}", metadata_path.display()))?;
+    let mut metadata = validate_session_metadata_bytes(&bytes).with_context(|| {
+        format!(
+            "metadata.json failed schema validation before stamp: {}",
+            metadata_path.display()
+        )
+    })?;
+
+    metadata.commit_shas = if append {
+        let mut merged = metadata.commit_shas.clone();
+        for sha in new_shas {
+            if !merged.iter().any(|existing| existing == sha) {
+                merged.push(sha.clone());
+            }
+        }
+        merged
+    } else {
+        new_shas.to_vec()
+    };
+
+    let json = serde_json::to_string_pretty(&metadata)
+        .context("serialize stamped session metadata to JSON")?;
+
+    // Belt-and-braces: re-validate the post-stamp JSON before writing. A
+    // malformed SHA slipping past the CLI-side validator (or schema drift)
+    // fires here rather than leaking a bad artifact.
+    validate_session_metadata_bytes(json.as_bytes())
+        .context("stamped session metadata failed schema validation before write")?;
+
+    atomic_write(&metadata_path, json.as_bytes())
+        .with_context(|| format!("atomic write {}", metadata_path.display()))?;
+
+    Ok(session_dir.to_path_buf())
+}
+
+/// Atomically replace `path` with `bytes`: write to `<path>.tmp`, fsync, then
+/// `rename(2)`. POSIX rename guarantees readers see either the old or the new
+/// file, never a half-written intermediate. Mirrors the pattern used by the
+/// issue-poller watermark.
+fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let tmp: PathBuf = {
+        let mut p = path.as_os_str().to_owned();
+        p.push(".tmp");
+        PathBuf::from(p)
+    };
+
+    {
+        let mut f = fs::File::create(&tmp)
+            .with_context(|| format!("create temp file {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write temp file {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("fsync temp file {}", tmp.display()))?;
+    }
+
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +650,187 @@ mod tests {
         );
         assert!(got.contains("\n- first entry body\n"), "bullet 1: {got}");
         assert!(got.contains("\n- second entry body\n"), "bullet 2: {got}");
+    }
+
+    // ─────────────────────── `stamp_commit_shas` ───────────────────────
+
+    /// Write a minimal schema-valid `metadata.json` into `session_dir` with
+    /// the given existing commit SHAs.
+    fn seed_metadata(session_dir: &Path, commit_shas: Vec<String>) {
+        fs::create_dir_all(session_dir).expect("mk session dir");
+        let meta = SessionMetadata {
+            session_id: "01JS6K1WR1CAPNMQRSNXY2VF0B".to_owned(),
+            schema_version: 1,
+            agent: "claude-code".to_owned(),
+            model: "claude-opus-4-7".to_owned(),
+            started_at: "2026-04-19T00:00:00Z".to_owned(),
+            finished_at: None,
+            commit_shas,
+            parent_session_id: None,
+            repo: "rodesai/pachyderm".to_owned(),
+            branch: "recall/cli-link-commits".to_owned(),
+            tags: vec!["worker-1".to_owned()],
+            ingested: false,
+        };
+        let json = serde_json::to_string_pretty(&meta).expect("serialize");
+        fs::write(session_dir.join("metadata.json"), json).expect("seed metadata");
+    }
+
+    #[test]
+    fn should_replace_commit_shas_by_default() {
+        // given: a session whose metadata already has one SHA
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_dir = tmp.path().to_path_buf();
+        seed_metadata(
+            &session_dir,
+            vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
+        );
+
+        // when: we stamp two fresh SHAs with append = false
+        let new_shas = vec![
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+        ];
+        let returned = stamp_commit_shas(&session_dir, &new_shas, false).expect("stamp");
+
+        // then: the file now contains only the new SHAs, in order
+        assert_eq!(returned, session_dir);
+        let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+        let meta = validate_session_metadata_bytes(&bytes).expect("re-validate");
+        assert_eq!(meta.commit_shas, new_shas);
+    }
+
+    #[test]
+    fn should_append_and_dedupe_with_flag() {
+        // given: a session whose metadata already has two SHAs
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_dir = tmp.path().to_path_buf();
+        let existing_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        let existing_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        seed_metadata(&session_dir, vec![existing_a.clone(), existing_b.clone()]);
+
+        // when: we stamp with append = true, including one SHA that already
+        // exists and one that doesn't
+        let new_shas = vec![
+            existing_b.clone(),
+            "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+        ];
+        stamp_commit_shas(&session_dir, &new_shas, true).expect("stamp");
+
+        // then: the existing SHAs retain their positions, and only the
+        // previously-absent SHA is appended
+        let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+        let meta = validate_session_metadata_bytes(&bytes).expect("re-validate");
+        assert_eq!(
+            meta.commit_shas,
+            vec![
+                existing_a,
+                existing_b,
+                "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_preserve_existing_order_when_appending() {
+        // given: a session with three SHAs in a specific order
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_dir = tmp.path().to_path_buf();
+        let a = "1111111111111111111111111111111111111111".to_owned();
+        let b = "2222222222222222222222222222222222222222".to_owned();
+        let c = "3333333333333333333333333333333333333333".to_owned();
+        seed_metadata(&session_dir, vec![a.clone(), b.clone(), c.clone()]);
+
+        // when: we append a batch that reshuffles some of the existing entries
+        // alongside a fresh one
+        let batch = vec![
+            c.clone(), // already present
+            "4444444444444444444444444444444444444444".to_owned(),
+            a.clone(), // already present
+        ];
+        stamp_commit_shas(&session_dir, &batch, true).expect("stamp");
+
+        // then: original order a, b, c is preserved, and the one new SHA
+        // lands at the tail in its batch-relative order
+        let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+        let meta = validate_session_metadata_bytes(&bytes).expect("re-validate");
+        assert_eq!(
+            meta.commit_shas,
+            vec![
+                a,
+                b,
+                c,
+                "4444444444444444444444444444444444444444".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_fail_when_result_would_violate_schema() {
+        // given: a session with clean metadata...
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_dir = tmp.path().to_path_buf();
+        seed_metadata(&session_dir, vec![]);
+
+        // ...and a malformed SHA injected directly, bypassing any CLI-side
+        // format validator (uppercase hex is not part of the schema's
+        // `^[0-9a-f]{7,40}$` pattern)
+        let bad = vec!["DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF".to_owned()];
+
+        // when: we try to stamp
+        let err = stamp_commit_shas(&session_dir, &bad, false)
+            .expect_err("post-stamp re-validate must reject a malformed SHA");
+
+        // then: the error comes from the schema re-validate before write
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("schema validation"),
+            "error should name schema validation: {msg}"
+        );
+    }
+
+    #[test]
+    fn should_write_atomically() {
+        // given: a session whose metadata.json already exists
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let session_dir = tmp.path().to_path_buf();
+        seed_metadata(&session_dir, vec![]);
+
+        // when: we stamp a fresh SHA
+        let new_shas = vec!["abcdef1234567890abcdef1234567890abcdef12".to_owned()];
+        stamp_commit_shas(&session_dir, &new_shas, false).expect("stamp");
+
+        // then: metadata.json is present, metadata.json.tmp is NOT left behind
+        // (the rename is the commit point; a successful run leaves no tmp)
+        assert!(session_dir.join("metadata.json").is_file());
+        assert!(
+            !session_dir.join("metadata.json.tmp").exists(),
+            "atomic-write tmp file must be cleaned up on success"
+        );
+
+        // ...and a re-read yields the stamped SHA
+        let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+        let meta = validate_session_metadata_bytes(&bytes).expect("re-validate");
+        assert_eq!(meta.commit_shas, new_shas);
+    }
+
+    #[test]
+    fn should_accept_valid_commit_sha_shapes() {
+        // given/when/then: a range of lengths 7..=40 of lowercase hex
+        assert!(is_valid_commit_sha("abcdef0"));
+        assert!(is_valid_commit_sha(
+            "1234567890abcdef1234567890abcdef12345678"
+        ));
+        // bad: too short
+        assert!(!is_valid_commit_sha("abc123"));
+        // bad: too long
+        assert!(!is_valid_commit_sha(
+            "1234567890abcdef1234567890abcdef1234567890"
+        ));
+        // bad: uppercase
+        assert!(!is_valid_commit_sha("ABCDEF0"));
+        // bad: non-hex char
+        assert!(!is_valid_commit_sha("abcdefg"));
     }
 
     #[test]

@@ -5,10 +5,12 @@
 //! mockable via shell (the integration tests drive a real `git` binary in a
 //! tempdir). If we ever need fine-grained object-DB access we can revisit.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, Context};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 /// Return the absolute path to the current git repository's worktree root.
 pub fn repo_root() -> anyhow::Result<PathBuf> {
@@ -94,6 +96,45 @@ pub fn origin_repo_slug() -> anyhow::Result<Option<String>> {
     Ok(parse_origin_slug(&url))
 }
 
+/// Run `git log --format=%H --since=<rfc3339> HEAD` in the given repo root and
+/// return the 40-char SHAs, newest-first (git's default order).
+///
+/// `since` is formatted as RFC 3339; git accepts this directly as a commit
+/// filter. Empty lines are skipped. Fails loud if git exits non-zero.
+pub fn log_shas_since(repo_root: &Path, since: &OffsetDateTime) -> anyhow::Result<Vec<String>> {
+    let since_str = since
+        .format(&Rfc3339)
+        .context("format `since` as RFC 3339")?;
+    let output = Command::new("git")
+        .args(["log", "--format=%H", "--since", &since_str, "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .context("failed to spawn `git log --format=%H --since=<ts> HEAD`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "`git log --format=%H --since={} HEAD` failed: {}",
+            since_str,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8(output.stdout).context("`git log` produced non-UTF8 output")?;
+    Ok(parse_log_shas(&stdout))
+}
+
+/// Parse newline-separated SHAs, filtering empties. Extracted for unit-testing
+/// without spawning git.
+fn parse_log_shas(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Extract an `owner/name` slug from a GitHub-style remote URL.
 ///
 /// Accepts:
@@ -177,5 +218,43 @@ mod tests {
 
         // then we refuse to guess a slug
         assert_eq!(slug, None);
+    }
+
+    #[test]
+    fn should_parse_multiline_git_log_output_into_shas() {
+        // given: canonical stdout from `git log --format=%H` — one SHA per
+        // line, trailing newline, newest-first
+        let stdout = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n\
+                      cafebabecafebabecafebabecafebabecafebabe\n\
+                      0123456789abcdef0123456789abcdef01234567\n";
+
+        // when: we parse it
+        let shas = parse_log_shas(stdout);
+
+        // then: three SHAs, in input order, no empties
+        assert_eq!(
+            shas,
+            vec![
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
+                "cafebabecafebabecafebabecafebabecafebabe".to_owned(),
+                "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_return_empty_vec_when_no_commits_since_cutoff() {
+        // given: git emits just a blank line (or nothing) when no commits
+        // match the `--since` filter
+        let stdout = "";
+        let also_stdout = "\n\n";
+
+        // when: we parse both forms
+        let a = parse_log_shas(stdout);
+        let b = parse_log_shas(also_stdout);
+
+        // then: empty vec in both cases
+        assert!(a.is_empty(), "bare empty must yield []: {a:?}");
+        assert!(b.is_empty(), "whitespace-only must yield []: {b:?}");
     }
 }

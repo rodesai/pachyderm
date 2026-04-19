@@ -6,11 +6,12 @@
 //! integration tests without spawning a subprocess.
 //!
 //! Subcommand modules live under `commands::*`. M0-3 shipped `init`; M0-4
-//! added `log`; M0-5 adds `summarize`. M0-6 will land `link-commits`.
+//! added `log`; M0-5 added `summarize`; M0-6 lands `link-commits`.
 
 pub mod cli;
 pub mod commands {
     pub mod init;
+    pub mod link_commits;
     pub mod log;
     pub mod summarize;
 }
