@@ -32,10 +32,7 @@ async-trait = { workspace = true }
 # `src/runner.rs` doc-comment. The `BatchSource` trait seam holds a local
 # `Batch` shape; the concrete `CollectorSource` that wraps
 # `opendata_ingest::Collector` lands alongside M1-5 when the consumer
-# starts actually writing raw payloads to MinIO. Upstream currently
-# uses `Duration::from_mins` (stabilized in Rust 1.91), which our pinned
-# 1.88 toolchain rejects — a separate toolchain bump or upstream fix
-# is a prerequisite for wiring the real Collector.
+# starts actually writing raw payloads to MinIO.
 
 [dev-dependencies]
 tokio = { workspace = true }

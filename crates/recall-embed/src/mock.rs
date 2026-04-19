@@ -144,7 +144,10 @@ mod tests {
         let chunk = Chunk::new_content("same payload", 3, ChunkSource::Issue);
 
         // when
-        let a = embedder.embed_batch(&[chunk.clone()]).await.unwrap();
+        let a = embedder
+            .embed_batch(std::slice::from_ref(&chunk))
+            .await
+            .unwrap();
         let b = embedder.embed_batch(&[chunk]).await.unwrap();
 
         // then
