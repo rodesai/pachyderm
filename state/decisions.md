@@ -106,3 +106,27 @@ rebase-to-common in the approval note — round-tripping the worker is
 not proportionate given this decision now exists as priors. (3)
 `recall-common` may grow as more shared types land; that is expected
 and does not itself warrant a new decision entry.
+
+## 2026-04-19: opendata-ingest consumed as a git dep against main
+**Context:** M1-3 (and by transitive dependency 15 downstream tasks
+spanning M1-3..M1-7, M2-3..M2-5, M3-2..M3-5, M4-2b, M4-3, M5-2, M5-3)
+blocked on whether the upstream `opendata-ingest` crate was published on
+crates.io. Sandbox could not verify; blocker sat in `state/blocked.md`
+for ~5 ticks. Human answered: use a git dep against the latest `main`
+of `opendata-oss/opendata`.
+**Decision:** Add `opendata-ingest = { git =
+"https://github.com/opendata-oss/opendata.git", branch = "main" }` to
+root `[workspace.dependencies]`. Downstream crates reference via
+`opendata-ingest = { workspace = true }`. Do NOT vendor. Do NOT pin to
+a specific commit SHA — `branch = "main"` tracks upstream so the loop
+benefits from upstream fixes. Cargo.lock still pins the exact commit
+until the next `cargo update`.
+**Consequences:** (1) `cargo update` becomes a meaningful action —
+workers must NOT run it unsolicited; Orchestrator decides when to
+refresh. (2) `cargo build` needs network access to github.com on the
+first build after `cargo clean`; CI's `rust` job must tolerate this.
+(3) If upstream `opendata-oss/opendata` ever renames or moves the
+`opendata-ingest` crate, workers flag in `blocked.md` rather than
+guessing. (4) Phase 2 may switch to a pinned crates.io version once
+upstream publishes; that migration is cheap (one line in `Cargo.toml`)
+but belongs in Phase 2's loop.
