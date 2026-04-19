@@ -1623,6 +1623,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "recall-consumer"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "recall-embed"
 version = "0.0.0"
 dependencies = [
@@ -2210,6 +2226,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

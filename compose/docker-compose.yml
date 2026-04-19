@@ -81,6 +81,13 @@ services:
       retries: 10
       start_period: 10s
 
+  # recall-consumer — the Rust `consumer` crate binary. Pulls batches off
+  # the stateless-ingest manifest produced by ingestion-service. Not yet
+  # wired into compose: the crate lives at `consumer/` but has no
+  # Dockerfile. Containerization for all Rust services (ingestion-service,
+  # query-service, consumer) is planned for a later milestone (~M1-7).
+  # Until then, run via `cargo run -p recall-consumer` locally.
+
 networks:
   recall:
     driver: bridge
