@@ -5,6 +5,7 @@ use tower_http::trace::TraceLayer;
 
 pub mod auth;
 pub mod routes;
+pub mod types;
 
 /// Build a router using the shared secret from `RECALL_INGESTION_AUTH_SECRET`.
 ///
@@ -23,6 +24,7 @@ pub fn router_with_state(state: auth::AuthState) -> Router {
     // middleware cleanly wraps only those routes and does not touch `/healthz`.
     let protected = Router::new()
         .route("/v1/sessions", post(routes::sessions_stub))
+        .route("/v1/issues", post(routes::issues_stub))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_bearer,

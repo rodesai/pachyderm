@@ -1,0 +1,14 @@
+{
+  "session_id": "01JSA3W3XQEP5RKN4PMQNZ3XH2",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T18:12:00Z",
+  "finished_at": "2026-04-19T18:35:00Z",
+  "commit_shas": ["df9f9fe"],
+  "parent_session_id": "01JSA0RCHW5TKP1QMPR6BV2AYZ",
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/ingestion-issues-stub",
+  "tags": ["worker-3", "phase-1", "m4-2a"],
+  "ingested": false
+}
