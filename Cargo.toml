@@ -59,3 +59,5 @@ rand_chacha = "0.3"
 # Bump to 0.12 in the same PR that lifts the toolchain to >= 1.85.
 # rustls-tls only — we deliberately avoid native-tls / system OpenSSL.
 reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+opendata-ingest = { git = "https://github.com/opendata-oss/opendata.git", branch = "main" }
+

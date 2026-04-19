@@ -9,13 +9,6 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
-pub async fn sessions_stub() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "status": "not_implemented", "task": "M1-3" })),
-    )
-}
-
 /// `POST /v1/issues` stub.
 ///
 /// Validates the typed request shape, then returns 501. The real

@@ -1,6 +1,6 @@
-//! Request shape for `POST /v1/issues`.
+//! Request shapes for `POST /v1/issues` and `POST /v1/sessions`.
 //!
-//! Mirrors the normalized issue JSON emitted by the M4-1 poller
+//! `/v1/issues` mirrors the normalized issue JSON emitted by the M4-1 poller
 //! (`issue_poller::normalize::NormalizedIssue`) and documented in
 //! `PLAN.md` section 3.3. The two types intentionally live in two different
 //! crates: the poller shape is the producer contract, and this one is the
@@ -8,9 +8,15 @@
 //! the poller can evolve its internal representation (e.g. add new fields)
 //! without forcing the HTTP contract to change.
 //!
+//! `/v1/sessions` accepts a raw tarball body (PLAN §3.4) plus a
+//! `X-Recall-Session-Id` header carrying the session ULID. The
+//! [`SessionIngestRequest`] type wraps those two inputs and exposes a cheap
+//! `validate` method that runs structural checks before any real work.
+//!
 //! Validation mirrors the cheap-checks-up-front pattern from
 //! `query_service::types::ContextRequest::validate`.
 
+use bytes::Bytes;
 use serde::Deserialize;
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
@@ -134,6 +140,82 @@ fn is_valid_repo(s: &str) -> bool {
     owner.chars().all(is_repo_char) && name.chars().all(is_repo_char)
 }
 
+// ----- POST /v1/sessions -----
+
+/// Maximum accepted body size for `POST /v1/sessions`: 64 MiB. Anything
+/// larger is almost certainly a bug (or an attempted OOM) — real session
+/// tarballs are a few hundred KiB at most.
+pub const MAX_SESSION_TARBALL_BYTES: usize = 64 * 1024 * 1024;
+
+/// HTTP header carrying the session ULID.
+pub const SESSION_ID_HEADER: &str = "x-recall-session-id";
+
+/// Bundle of inbound `/v1/sessions` inputs: the raw tarball body and the
+/// session ULID extracted from `X-Recall-Session-Id`. Constructed by the
+/// handler and validated before any ingestion work.
+#[derive(Debug)]
+pub struct SessionIngestRequest {
+    pub session_id: String,
+    pub tarball: Bytes,
+}
+
+/// Validation failures for [`SessionIngestRequest`]. Handler converts these
+/// into `400 {"error":"invalid_request","reason":"..."}` responses (or
+/// `413` for `BodyTooLarge`).
+#[derive(Debug, Error)]
+pub enum SessionValidationError {
+    #[error("missing {SESSION_ID_HEADER} header")]
+    MissingSessionId,
+    #[error("session_id {0:?} is not a valid ULID")]
+    MalformedSessionId(String),
+    #[error("body must be a tarball (gzipped `.tar.gz` or bare `.tar`); got a body that does not match either signature")]
+    NotATarball,
+    #[error("body size {actual} exceeds cap of {max} bytes")]
+    BodyTooLarge { actual: usize, max: usize },
+}
+
+impl SessionIngestRequest {
+    /// Cheap structural checks: ULID parses, body size is under the cap,
+    /// body starts with a recognized tarball magic. Short-circuits before
+    /// any real ingestion work happens.
+    pub fn validate(&self) -> Result<(), SessionValidationError> {
+        if recall_schema::parse_ulid(&self.session_id).is_err() {
+            return Err(SessionValidationError::MalformedSessionId(
+                self.session_id.clone(),
+            ));
+        }
+
+        if self.tarball.len() > MAX_SESSION_TARBALL_BYTES {
+            return Err(SessionValidationError::BodyTooLarge {
+                actual: self.tarball.len(),
+                max: MAX_SESSION_TARBALL_BYTES,
+            });
+        }
+
+        if !looks_like_tarball(&self.tarball) {
+            return Err(SessionValidationError::NotATarball);
+        }
+
+        Ok(())
+    }
+}
+
+/// Heuristic: accept either a gzip stream (`1f 8b` magic, the `.tar.gz`
+/// common case) or a bare POSIX `ustar` archive (`ustar` magic at offset
+/// 257). We deliberately don't fully parse the archive here — that's the
+/// consumer's job; the handler just rejects obviously wrong content types.
+#[must_use]
+pub fn looks_like_tarball(bytes: &[u8]) -> bool {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return true;
+    }
+    // POSIX tar: "ustar" at offset 257 (inside the first 512-byte header block).
+    if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +325,105 @@ mod tests {
             req.validate(),
             Err(ValidationError::InvalidClosedAt(_))
         ));
+    }
+
+    // ----- SessionIngestRequest -----
+
+    /// Produces a minimal valid `.tar.gz` header by prefixing the gzip magic.
+    /// We don't need a real tar; the handler only checks magic + hands the
+    /// bytes to the ingestor, which does the real parse.
+    fn gzip_body() -> Bytes {
+        let mut v = Vec::with_capacity(16);
+        v.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00]);
+        v.extend_from_slice(b"payload");
+        Bytes::from(v)
+    }
+
+    /// Produces a bare-tar body by writing "ustar" at offset 257 inside a
+    /// zeroed 512-byte block. Matches the POSIX ustar magic check.
+    fn ustar_body() -> Bytes {
+        let mut v = vec![0u8; 512];
+        v[257..262].copy_from_slice(b"ustar");
+        Bytes::from(v)
+    }
+
+    fn valid_session() -> SessionIngestRequest {
+        SessionIngestRequest {
+            session_id: "01JSC1W1RCHWATKPBQMPRNVF0B".into(),
+            tarball: gzip_body(),
+        }
+    }
+
+    #[test]
+    fn should_accept_valid_gzip_tarball() {
+        // given
+        let req = valid_session();
+
+        // when
+        let result = req.validate();
+
+        // then
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+    }
+
+    #[test]
+    fn should_accept_bare_ustar_tarball() {
+        // given
+        let mut req = valid_session();
+        req.tarball = ustar_body();
+
+        // when / then
+        assert!(req.validate().is_ok());
+    }
+
+    #[test]
+    fn should_reject_non_tarball_body() {
+        // given: plain JSON body — neither gzip nor ustar magic
+        let mut req = valid_session();
+        req.tarball = Bytes::from_static(b"{\"not\":\"a tarball\"}");
+
+        // when / then
+        assert!(matches!(
+            req.validate(),
+            Err(SessionValidationError::NotATarball)
+        ));
+    }
+
+    #[test]
+    fn should_reject_malformed_session_id() {
+        // given: a 26-char string containing a forbidden `I` (Crockford excludes I/L/O/U)
+        let mut req = valid_session();
+        req.session_id = "01JSC1W1RCHWATKPBQMPRNVFIB".into();
+
+        // when / then
+        assert!(matches!(
+            req.validate(),
+            Err(SessionValidationError::MalformedSessionId(_))
+        ));
+    }
+
+    #[test]
+    fn should_reject_body_over_cap() {
+        // given: a body pretending to be just over 64 MiB
+        let mut v = vec![0x1f, 0x8b];
+        v.resize(MAX_SESSION_TARBALL_BYTES + 1, 0);
+        let req = SessionIngestRequest {
+            session_id: "01JSC1W1RCHWATKPBQMPRNVF0B".into(),
+            tarball: Bytes::from(v),
+        };
+
+        // when / then
+        assert!(matches!(
+            req.validate(),
+            Err(SessionValidationError::BodyTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn should_detect_gzip_magic_via_looks_like_tarball() {
+        // given / when / then
+        assert!(looks_like_tarball(&[0x1f, 0x8b, 0x00, 0x00]));
+        assert!(!looks_like_tarball(&[0x1f]));
+        assert!(!looks_like_tarball(b"PK\x03\x04"));
     }
 }

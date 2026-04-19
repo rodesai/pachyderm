@@ -1053,10 +1053,12 @@ name = "ingestion-service"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-test",
  "bytes",
  "hyper 1.9.0",
+ "recall-schema",
  "serde",
  "serde_json",
  "subtle",

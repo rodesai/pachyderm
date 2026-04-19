@@ -1,0 +1,19 @@
+{
+  "session_id": "01JSC1W1RCHWATKPBQMPRNVF0B",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T21:19:51Z",
+  "commit_shas": [
+    "9146e337e210dd4b4e770e8749ad799e3dbe6cef",
+    "eadb0c4ba5052ddf4d028e8d9dc5f79417ce342d"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/ingestion-sessions-wiring",
+  "tags": [
+    "worker-1",
+    "phase-1",
+    "m1-3"
+  ],
+  "ingested": false
+}
