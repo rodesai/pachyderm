@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://recall.dev/schemas/session.v1.json",
+  "title": "Recall session metadata",
+  "description": "Structured metadata for an agent coding session as written to `.agent-sessions/<session-ulid>/metadata.json`. See PLAN.md \u00a73.1 for the full session-detail format (prompt.md, summary.md, log.md, metadata.json). This schema is frozen at v1; additive, non-breaking changes only. Any breaking change MUST bump to `session.v2.json` and increment `schema_version`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "session_id",
+    "schema_version",
+    "agent",
+    "model",
+    "started_at",
+    "commit_shas",
+    "repo",
+    "branch",
+    "ingested"
+  ],
+  "properties": {
+    "session_id": {
+      "description": "ULID identifying this session. Crockford Base32, 26 chars, no I/L/O/U.",
+      "$ref": "#/$defs/ulid"
+    },
+    "schema_version": {
+      "description": "Schema version for this metadata document. v1 only.",
+      "const": 1
+    },
+    "agent": {
+      "description": "Coding agent that produced this session. Known values include `claude-code`, `codex`, `cursor`, `aider`, `other`, but this field is intentionally a free-form non-empty string (not an enum) because the agent ecosystem will grow and we do not want to force a schema bump every time a new agent appears. Consumers that care about a fixed set should apply their own allow-list downstream.",
+      "type": "string",
+      "minLength": 1
+    },
+    "model": {
+      "description": "Model identifier, e.g., `claude-opus-4-7`. Free-form non-empty string for the same reason as `agent`.",
+      "type": "string",
+      "minLength": 1
+    },
+    "started_at": {
+      "description": "RFC 3339 / ISO 8601 timestamp when the session began.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "description": "RFC 3339 / ISO 8601 timestamp when the session ended. `null` while the session is in progress.",
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "commit_shas": {
+      "description": "Git commit SHAs this session produced or is associated with. Accepts short (>=7) through full (40) lowercase hex SHAs. May be empty (stamped later by `recall link-commits`).",
+      "type": "array",
+      "items": { "$ref": "#/$defs/commit_sha" },
+      "uniqueItems": true
+    },
+    "parent_session_id": {
+      "description": "ULID of the parent session this one forked/continued from. `null` if this session is a root.",
+      "oneOf": [
+        { "$ref": "#/$defs/ulid" },
+        { "type": "null" }
+      ]
+    },
+    "repo": {
+      "description": "GitHub-style `owner/name` slug identifying the repository this session ran in.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+    },
+    "branch": {
+      "description": "Git branch the session worked on.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "tags": {
+      "description": "Free-form lowercase tags for filtering/search. Each tag: 1-64 chars, starts with [a-z0-9], body [a-z0-9-_].",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-_]{0,63}$"
+      }
+    },
+    "ingested": {
+      "description": "Set to `true` by the CI ingestion step once the session has been handed off to the Ingestion Service. Workers write `false` at session start.",
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "ulid": {
+      "type": "string",
+      "description": "ULID: 26-character Crockford Base32 string (excludes I, L, O, U).",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "commit_sha": {
+      "type": "string",
+      "description": "Git commit SHA: 7-40 lowercase hex chars (short or full).",
+      "pattern": "^[0-9a-f]{7,40}$"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "session_id": "01J5T4R3KXBMZ7QV9N2WG8YDHP",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-18T14:03:00Z",
+  "commit_shas": [],
+  "repo": "opendata-oss/opendata",
+  "branch": "main",
+  "ingested": false,
+  "unknown_field": "x"
+}

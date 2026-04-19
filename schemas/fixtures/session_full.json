@@ -1,0 +1,17 @@
+{
+  "session_id": "01J5T4R3KXBMZ7QV9N2WG8YDHP",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-18T14:03:00Z",
+  "finished_at": "2026-04-18T15:22:00Z",
+  "commit_shas": [
+    "de7dbd9",
+    "5224d5d0e2a1f3b8c4e6d7a9b8c5e4f3a2b1c0d9"
+  ],
+  "parent_session_id": "01J5T3QR8YAZX6KVNPE2HG7DWC",
+  "repo": "opendata-oss/opendata",
+  "branch": "feature/promql-timeseries",
+  "tags": ["timeseries", "promql", "worker-1"],
+  "ingested": true
+}
