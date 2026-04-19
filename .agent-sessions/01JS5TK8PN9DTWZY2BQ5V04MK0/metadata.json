@@ -1,0 +1,15 @@
+{
+  "session_id": "01JS5TK8PN9DTWZY2BQ5V04MK0",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T13:58:00Z",
+  "finished_at": "2026-04-19T14:05:00Z",
+  "commit_shas": ["3d6eb9a", "d43cc1d", "236bf28"],
+  "parent_session_id": null,
+  "repo": "responsive-dev/pachyderm",
+  "branch": "main",
+  "tags": ["orchestrator", "phase-1", "tick-001", "bootstrap"],
+  "ingested": false,
+  "notes": "Hand-created per EXECUTION.md §0 / §6 — the `recall` CLI and schema freeze (M0-1/M0-2) don't exist yet, so fields match the provisional PLAN.md §3.1 shape. Orchestrator will re-validate after M0-2 lands."
+}
