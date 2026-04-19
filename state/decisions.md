@@ -43,3 +43,37 @@ with `EXECUTION-PHASE-2.md`; it is out of scope here.
 **Consequences:** Enforced at review time, not just at plan time. If a
 task description ever seems to require cloud work, that's a bug in
 this roadmap and belongs in `blocked.md`.
+
+## 2026-04-19: Session ULIDs are Orchestrator-supplied; Reviewer approves-with-note on typos, Orchestrator fixes pre-merge
+**Context:** On tick-002, the Orchestrator's wave-2 briefs to workers 2
+and 3 contained malformed 27-character session_ids
+(`01JS6H6WRKR2D3PNQRJMYZ4F0G1`, `01JS6H7WRKR3E4QPRSKNZA5G1H2`). A valid
+Crockford Base32 ULID is exactly 26 characters (see
+`schemas/session.v1.json $defs.ulid.pattern`). Worker-1 independently
+self-corrected its brief; workers 2 and 3 followed the literal brief
+and landed directories + `metadata.json` files that fail
+`validate_session_metadata_bytes`. The M0-2 validator flags both:
+`"…27-char-id…" does not match "^[0-9A-HJKMNP-TV-Z]{26}$" at /session_id`.
+**Decision:** Session ULIDs for worker sessions are the Orchestrator's
+responsibility to supply **correctly** (i.e. exactly 26 Crockford chars,
+I/L/O/U excluded). When the Orchestrator does supply a malformed ULID
+and the worker honored it in good faith, the Reviewer's default is
+**approve-with-note**, not request-changes: the round-trip latency of
+returning the branch to the worker (full tick cost) outweighs the
+cleanliness of a one-line diff the Orchestrator can apply during merge
+(directory rename + `session_id` field edit). Rationale: the root cause
+is upstream of the worker, the fix is mechanical, and keeping the loop
+moving matters in a compose-only Phase 1. The Reviewer documents the
+specific rename in the `review-queue.md` approval note so the
+next-tick Orchestrator has a turnkey cleanup plan.
+**Consequences:** (1) Orchestrators must sanity-check ULID length
+(26) before embedding in task briefs; a `wc -c` on the generated value
+suffices. (2) Reviewer approvals that depend on a pre-merge rename are
+explicitly tagged "APPROVED-WITH-NOTE" and the note travels with the
+entry. (3) If a future tick surfaces the same class of typo after this
+decision lands, the Reviewer may escalate to request-changes for the
+repeated failure (since the process cost of the typo is now borne by
+the Orchestrator's process, not just one-off goodwill). (4) The
+`should_validate_own_session_metadata` test pattern that worker-1
+introduced in M0-2 is a useful regression guard and should be mirrored
+by future workers once the CLI lands an ergonomic way to do so.
