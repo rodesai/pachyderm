@@ -15,7 +15,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-3 `recall init` subcommand (§3.7) (owner: worker-1, branch: recall/cli-init, merged 2026-04-19 @ 85bb1f7)
 - [x] M0-4 `recall log` subcommand (§3.7) (owner: worker-1, branch: recall/cli-log, merged 2026-04-19 @ bf62c7a)
 - [x] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) (owner: worker-1, branch: recall/cli-summarize, merged 2026-04-19 @ 1fdb833)
-- [R] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5] (owner: worker-1, branch: recall/cli-link-commits)
+- [x] M0-6 `recall link-commits` subcommand (§3.7) (owner: worker-1, branch: recall/cli-link-commits, merged 2026-04-19 @ 2e6d3c0)
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
@@ -50,7 +50,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
 
 ## M5 — Dogfood
-- [ ] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) [depends: M0-3, M0-4, M0-5, M0-6]
+- [>] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) [depends: M0-3, M0-4, M0-5, M0-6] (owner: worker-1, branch: recall/claude-md-session-workflow)
 - [ ] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6]
 - [ ] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6]
 
