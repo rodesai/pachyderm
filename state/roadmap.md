@@ -17,14 +17,15 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) (owner: worker-1, branch: recall/cli-summarize, merged 2026-04-19 @ 1fdb833)
 - [x] M0-6 `recall link-commits` subcommand (§3.7) (owner: worker-1, branch: recall/cli-link-commits, merged 2026-04-19 @ 2e6d3c0)
 - [x] M0-7 Toolchain bump 1.82 → 1.88 + remove edition-2024 workarounds (owner: worker-1, branch: recall/toolchain-bump-185, merged 2026-04-19 @ b197fb4)
+- [>] M0-8 Toolchain bump 1.88 → 1.94 (opendata-ingest requires `Duration::from_mins`, stabilized in 1.91; upstream Dockerfile targets 1.94) (owner: worker-1, branch: recall/toolchain-bump-194)
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
 - [x] M1-3 Ingestion Service `POST /v1/sessions` → `RecallIngestor` trait + MockIngestor wiring (§3.4) **partial** (owner: worker-1, branch: recall/ingestion-sessions-wiring, merged 2026-04-19 @ d0c6aac) — real Ingestor wire-up deferred to M1-3b pending toolchain decision.
-- [>] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait (owner: worker-1, branch: recall/ingestion-opendata-ingestor) — one new file `ingestion-service/src/opendata_ingestor.rs` + one-line swap in `lib.rs::router`
-- [>] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3] (owner: worker-3, branch: recall/consumer-skeleton)
+- [ ] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait [depends: M0-8 (upstream opendata-ingest requires Rust ≥ 1.91 for `Duration::from_mins`)]
+- [x] M1-4 Consumer skeleton: `Collector::next_batch` loop + BatchSource trait seam (§3.5) (owner: worker-3, branch: recall/consumer-skeleton, merged 2026-04-19 @ dcb5ce8)
 - [ ] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1]
 - [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
 - [ ] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) [depends: M1-5, M1-6]
