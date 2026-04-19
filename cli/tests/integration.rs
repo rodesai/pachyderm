@@ -126,6 +126,73 @@ fn should_create_valid_session_directory() {
 }
 
 #[test]
+fn should_create_session_dir_at_explicit_ulid_when_session_flag_set() {
+    // given: a temp git repo with a GitHub-style origin, and an
+    // Orchestrator-shaped ULID the worker was handed in their brief
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let pinned = "01JSBV2W2CXR5RKNPMQWXY3VF0";
+    assert_eq!(pinned.len(), 26);
+
+    // when: we run `recall init --session <pinned>`
+    let output = run_recall(tmp.path(), &["init", "--session", pinned]);
+
+    // then: success, stdout is the session dir, the dir basename is the
+    // pinned ULID (not some freshly-minted value), and
+    // `metadata.session_id` matches — the whole point of the flag is that
+    // these two stay in lock-step without a rename + hand-edit dance
+    assert!(
+        output.status.success(),
+        "recall init --session failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let session_dir = PathBuf::from(printed.trim());
+    assert_eq!(
+        session_dir.file_name().unwrap().to_string_lossy(),
+        pinned,
+        "directory must be named after the pinned ULID"
+    );
+
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read metadata");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema must accept");
+    assert_eq!(meta.session_id, pinned);
+}
+
+#[test]
+fn should_reject_init_when_session_flag_would_overwrite_existing_dir() {
+    // given: a git repo where the target session dir already exists (the
+    // same collision guard that fires for a freshly-generated ULID lands
+    // here too — `--session` is only safe because `session::create`
+    // refuses to overwrite)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let pinned = "01JSBV2W2CXR5RKNPMQWXY3VF0";
+    let clash = tmp.path().join(".agent-sessions").join(pinned);
+    fs::create_dir_all(&clash).expect("pre-create clash dir");
+
+    // when: we run `recall init --session <pinned>` at that exact ULID
+    let output = run_recall(tmp.path(), &["init", "--session", pinned]);
+
+    // then: non-zero exit and stderr names the collision. The pre-existing
+    // dir remains untouched (no half-written metadata.json sneaking in).
+    assert!(
+        !output.status.success(),
+        "recall init must refuse to overwrite an existing session dir"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("already exists"),
+        "error should flag the collision: stderr={stderr}"
+    );
+    assert!(clash.is_dir(), "pre-existing dir must remain");
+    assert!(
+        !clash.join("metadata.json").exists(),
+        "no metadata.json must leak into the pre-existing dir"
+    );
+}
+
+#[test]
 fn should_fall_back_to_local_slug_when_no_origin() {
     // given: a temp git repo with no `origin` remote
     let tmp = tempfile::tempdir().expect("tempdir");
