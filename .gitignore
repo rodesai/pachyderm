@@ -1,0 +1,13 @@
+# Rust build output
+target/
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Local env (compose secrets land later)
+.env
