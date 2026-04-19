@@ -765,3 +765,223 @@ fn should_round_trip_through_recall_schema_validator_after_stamp() {
         "atomic-write tmp file must be cleaned up on success"
     );
 }
+
+// ───────────────── `recall link-commits --all-on-branch` (M5-1b) ─────────────────
+
+#[test]
+fn should_stamp_all_branch_commits_with_all_on_branch_flag() {
+    // given: a repo whose `main` holds just the init commit, plus a
+    // `feature` branch with three real commits on top. A session is
+    // initialized from the feature branch.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    run_git(tmp.path(), &["checkout", "-b", "feature"]);
+    let sha_a = commit_change(tmp.path(), "a.txt", "a\n", "feature-a");
+    let sha_b = commit_change(tmp.path(), "b.txt", "b\n", "feature-b");
+    let sha_c = commit_change(tmp.path(), "c.txt", "c\n", "feature-c");
+    let session_dir = recall_init(tmp.path());
+
+    // when: we run `recall link-commits --all-on-branch`
+    let output = run_recall(tmp.path(), &["link-commits", "--all-on-branch"]);
+
+    // then: success, and metadata.commit_shas lists [a, b, c] oldest-first
+    // (per `git rev-list --reverse`). This is the mental model — "the SHAs
+    // in the order I committed them."
+    assert!(
+        output.status.success(),
+        "recall link-commits --all-on-branch failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read metadata");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema");
+    assert_eq!(meta.commit_shas, vec![sha_a, sha_b, sha_c]);
+}
+
+#[test]
+fn should_use_custom_main_branch_name() {
+    // given: a repo whose default branch is `trunk` (not `main`), with a
+    // `feature` branch holding two commits beyond trunk's tip
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Build a repo with `trunk` as the initial branch so no `main` exists.
+    run_git(tmp.path(), &["init", "-b", "trunk"]);
+    run_git(tmp.path(), &["config", "user.email", "test@example.com"]);
+    run_git(tmp.path(), &["config", "user.name", "Test"]);
+    run_git(tmp.path(), &["commit", "--allow-empty", "-m", "init"]);
+    run_git(
+        tmp.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/rodesai/pachyderm.git",
+        ],
+    );
+    run_git(tmp.path(), &["checkout", "-b", "feature"]);
+    let sha_1 = commit_change(tmp.path(), "x.txt", "x\n", "x");
+    let sha_2 = commit_change(tmp.path(), "y.txt", "y\n", "y");
+    let session_dir = recall_init(tmp.path());
+
+    // when: we pass `--main-branch trunk`
+    let output = run_recall(
+        tmp.path(),
+        &["link-commits", "--all-on-branch", "--main-branch", "trunk"],
+    );
+
+    // then: success, both feature commits land in commit_shas (in author order)
+    assert!(
+        output.status.success(),
+        "recall link-commits --main-branch trunk failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema");
+    assert_eq!(meta.commit_shas, vec![sha_1, sha_2]);
+
+    // sanity check: the default (`main`) would have failed because `main`
+    // doesn't exist in this repo
+    let default_attempt = run_recall(tmp.path(), &["link-commits", "--all-on-branch"]);
+    assert!(
+        !default_attempt.status.success(),
+        "default --main-branch=main must fail when repo uses trunk"
+    );
+    let stderr = String::from_utf8_lossy(&default_attempt.stderr);
+    assert!(
+        stderr.contains("main-branch") || stderr.contains("\"main\"") || stderr.contains("ref"),
+        "error should explain the missing ref: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_reject_explicit_shas_and_all_on_branch_together() {
+    // given: any repo + session (the ArgGroup fires at argv-parse, before
+    // session resolution)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _session = recall_init(tmp.path());
+
+    // when: we pass both an explicit SHA and `--all-on-branch`
+    let sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let output = run_recall(tmp.path(), &["link-commits", sha, "--all-on-branch"]);
+
+    // then: clap's ArgGroup rejects the invocation — the two represent
+    // different source-of-truth strategies and mixing them is ambiguous
+    assert!(
+        !output.status.success(),
+        "clap must reject positional SHAs + --all-on-branch"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used")
+            || stderr.contains("conflict")
+            || stderr.contains("the argument"),
+        "clap should flag the conflict: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_reject_since_and_all_on_branch_together() {
+    // given: any repo + session
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _session = recall_init(tmp.path());
+
+    // when: we pass both --since and --all-on-branch
+    let output = run_recall(
+        tmp.path(),
+        &[
+            "link-commits",
+            "--since",
+            "2026-04-19T00:00:00Z",
+            "--all-on-branch",
+        ],
+    );
+
+    // then: clap refuses — `--since` is the cutoff strategy, `--all-on-branch`
+    // is the range strategy; they're mutually exclusive
+    assert!(
+        !output.status.success(),
+        "clap must reject --since + --all-on-branch"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot be used")
+            || stderr.contains("conflict")
+            || stderr.contains("the argument"),
+        "clap should flag the conflict: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_noop_when_head_is_at_merge_base() {
+    // given: a session on `main`, where HEAD *is* the merge-base with itself
+    // — no commits on the branch past main. Existing commit_shas contains
+    // one sentinel SHA so we can assert `--append` preserves it while the
+    // derivation returns an empty set.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let ulid = session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let sentinel = "abcdef1234567890abcdef1234567890abcdef12";
+    let seed = run_recall(tmp.path(), &["link-commits", sentinel, "--session", &ulid]);
+    assert!(seed.status.success(), "seed stamp failed");
+
+    // when: we run `--all-on-branch --append` with HEAD still at the init
+    // commit (i.e. HEAD == main == merge-base), so the derived list is empty
+    let output = run_recall(
+        tmp.path(),
+        &[
+            "link-commits",
+            "--all-on-branch",
+            "--append",
+            "--session",
+            &ulid,
+        ],
+    );
+
+    // then: success (empty derivation is a no-op, not an error), and the
+    // sentinel SHA is preserved thanks to `--append`'s union semantics
+    assert!(
+        output.status.success(),
+        "recall link-commits must no-op cleanly at HEAD == merge-base: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(session_dir.join("metadata.json")).expect("read");
+    let meta = validate_session_metadata_bytes(&bytes).expect("schema");
+    assert_eq!(
+        meta.commit_shas,
+        vec![sentinel.to_owned()],
+        "sentinel SHA must be preserved by --append over an empty derivation"
+    );
+}
+
+#[test]
+fn should_reject_all_on_branch_in_detached_head() {
+    // given: a repo + a feature branch with one commit on top, then we
+    // deliberately detach HEAD by checking out the SHA directly
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    run_git(tmp.path(), &["checkout", "-b", "feature"]);
+    let sha = commit_change(tmp.path(), "d.txt", "d\n", "detached");
+    // Init the session *before* detaching so `recall init` can resolve a
+    // branch name (it rejects detached HEAD too).
+    let _session = recall_init(tmp.path());
+    run_git(tmp.path(), &["checkout", &sha]);
+
+    // when: we run `recall link-commits --all-on-branch` with detached HEAD
+    let output = run_recall(tmp.path(), &["link-commits", "--all-on-branch"]);
+
+    // then: non-zero exit, stderr explains the detached-HEAD constraint
+    assert!(
+        !output.status.success(),
+        "recall link-commits --all-on-branch must refuse a detached HEAD"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("detached") || stderr.contains("attached HEAD"),
+        "error should mention detached HEAD: stderr={stderr}"
+    );
+}

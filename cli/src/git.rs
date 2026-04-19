@@ -135,6 +135,69 @@ fn parse_log_shas(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+/// Return the best common ancestor SHA of two refs via `git merge-base <a> <b>`.
+///
+/// Operates in the current process working directory, matching every other
+/// shell-out in this module. Errors out if git exits non-zero — the common
+/// failure mode is "no common ancestor", which is what callers need to surface
+/// (e.g. `--all-on-branch` with a main-branch name that points at an unrelated
+/// history).
+pub fn merge_base(a: &str, b: &str) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .args(["merge-base", a, b])
+        .output()
+        .context("failed to spawn `git merge-base`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "`git merge-base {a} {b}` failed (no common ancestor?): {}",
+            stderr.trim()
+        ));
+    }
+
+    let sha = String::from_utf8(output.stdout)
+        .context("`git merge-base` produced non-UTF8 output")?
+        .trim()
+        .to_owned();
+
+    if sha.is_empty() {
+        return Err(anyhow!("`git merge-base {a} {b}` returned empty output"));
+    }
+
+    Ok(sha)
+}
+
+/// Return the SHAs on `<from>..<to>`, oldest-first, excluding merge commits.
+///
+/// Shells out to `git rev-list --reverse --no-merges <from>..<to>`. The
+/// `--reverse` flag is load-bearing: callers (notably `--all-on-branch`) want
+/// the SHAs in the order the commits were authored, not git's default
+/// newest-first — "the SHAs for the work of this branch, in the order I
+/// committed them" is what workers mean.
+///
+/// Empty stdout (HEAD == merge-base, i.e. no commits on the branch) returns
+/// an empty vec without error — callers treat that as a clean no-op.
+pub fn log_shas_range(from: &str, to: &str) -> anyhow::Result<Vec<String>> {
+    let range = format!("{from}..{to}");
+    let output = Command::new("git")
+        .args(["rev-list", "--reverse", "--no-merges", &range])
+        .output()
+        .context("failed to spawn `git rev-list`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "`git rev-list --reverse --no-merges {range}` failed: {}",
+            stderr.trim()
+        ));
+    }
+
+    let stdout =
+        String::from_utf8(output.stdout).context("`git rev-list` produced non-UTF8 output")?;
+    Ok(parse_log_shas(&stdout))
+}
+
 /// Extract an `owner/name` slug from a GitHub-style remote URL.
 ///
 /// Accepts:
@@ -256,5 +319,201 @@ mod tests {
         // then: empty vec in both cases
         assert!(a.is_empty(), "bare empty must yield []: {a:?}");
         assert!(b.is_empty(), "whitespace-only must yield []: {b:?}");
+    }
+
+    // ─────────────── helpers shared by merge_base / log_shas_range tests ───────────────
+    //
+    // `merge_base` and `log_shas_range` both shell out in the current process
+    // working directory (matching `log_shas_since`'s signature fence, which the
+    // CLI reaches via its binary's cwd). Cargo runs unit tests across multiple
+    // threads in one process, so tests that `set_current_dir` must serialize
+    // against each other or they race on the process-wide cwd.
+
+    use std::sync::Mutex;
+
+    /// Guard the process-wide cwd across git-subprocess tests in this module.
+    /// Poisoning is ignored — a panicking test may leave the cwd pointing at
+    /// its (about-to-be-dropped) tempdir. The guard's `Drop` impl restores cwd
+    /// to a known-good anchor (`CARGO_MANIFEST_DIR`) so the *next* test that
+    /// acquires the guard starts from a valid directory.
+    static CWD_GUARD: Mutex<()> = Mutex::new(());
+
+    /// RAII guard: acquire the cwd mutex, chdir to `target`, and on drop
+    /// restore cwd to the crate's manifest dir (a guaranteed-still-present
+    /// directory). Using a stable anchor rather than "whatever cwd was before"
+    /// keeps us robust against a prior test whose tempdir got cleaned up.
+    struct CwdGuard<'a> {
+        _mutex: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> CwdGuard<'a> {
+        fn enter(target: &Path) -> Self {
+            let mutex = CWD_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Always anchor cwd to a stable, existing dir first so the chdir
+            // below has a valid "undo" target that can't have been swept up
+            // by a prior test's tempdir drop.
+            std::env::set_current_dir(env!("CARGO_MANIFEST_DIR"))
+                .expect("anchor cwd to CARGO_MANIFEST_DIR");
+            std::env::set_current_dir(target).unwrap_or_else(|e| panic!("chdir {target:?}: {e}"));
+            CwdGuard { _mutex: mutex }
+        }
+    }
+
+    impl Drop for CwdGuard<'_> {
+        fn drop(&mut self) {
+            // Restore to the anchor before the tempdir is dropped; if this
+            // fails we can't do much besides let the next test's enter() fail
+            // loudly (which is informative on its own).
+            let _ = std::env::set_current_dir(env!("CARGO_MANIFEST_DIR"));
+        }
+    }
+
+    /// Run a plain `git` command in `dir`, asserting success.
+    fn run_git_in(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap_or_else(|e| panic!("spawn git {args:?}: {e}"));
+        assert!(status.success(), "git {args:?} failed in {dir:?}");
+    }
+
+    /// Run a git command in `dir` and return trimmed stdout.
+    fn git_stdout_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn git {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {dir:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Initialize a minimal git repo with a single commit on `main`.
+    /// `root_marker` differentiates the root commit so two independently-built
+    /// repos end up with different root SHAs (same tree + same user ident +
+    /// same message within the same second would otherwise collide).
+    fn init_repo_with_marker(dir: &Path, root_marker: &str) {
+        run_git_in(dir, &["init", "-b", "main"]);
+        run_git_in(dir, &["config", "user.email", "test@example.com"]);
+        run_git_in(dir, &["config", "user.name", "Test"]);
+        // A non-empty, label-specific first commit guarantees the root SHA
+        // differs across independently-initialized repos even when they
+        // run in the same wall-clock second.
+        std::fs::write(dir.join("ROOT_MARKER"), root_marker).expect("write ROOT_MARKER");
+        run_git_in(dir, &["add", "ROOT_MARKER"]);
+        run_git_in(dir, &["commit", "-m", root_marker]);
+    }
+
+    /// Default marker for tests that only need one repo.
+    fn init_repo(dir: &Path) {
+        init_repo_with_marker(dir, "root-default");
+    }
+
+    /// Add `name` with `body`, commit with `msg`, and return the resulting HEAD SHA.
+    fn commit_file(dir: &Path, name: &str, body: &str, msg: &str) -> String {
+        std::fs::write(dir.join(name), body).expect("write");
+        run_git_in(dir, &["add", name]);
+        run_git_in(dir, &["commit", "-m", msg]);
+        git_stdout_in(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn should_return_merge_base_for_divergent_branches() {
+        // given: a repo with a root commit, a `feature` branch with one commit
+        // on top, and one additional commit on `main` past the fork — so
+        // merge-base(main, feature) is the fork point (the root commit)
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        init_repo(dir);
+        let fork = git_stdout_in(dir, &["rev-parse", "HEAD"]);
+        run_git_in(dir, &["checkout", "-b", "feature"]);
+        commit_file(dir, "f1.txt", "f1\n", "feature-1");
+        run_git_in(dir, &["checkout", "main"]);
+        commit_file(dir, "m1.txt", "m1\n", "main-1");
+
+        // when: we pin cwd to the tempdir and ask for the merge-base
+        let cwd = CwdGuard::enter(dir);
+        let got = merge_base("main", "feature").expect("merge-base must succeed");
+        drop(cwd);
+
+        // then: the returned SHA is the fork point (not either tip)
+        assert_eq!(got, fork, "merge-base must be the fork commit");
+    }
+
+    #[test]
+    fn should_fail_when_no_common_ancestor() {
+        // given: two repos with entirely independent histories, merged into
+        // one object database via `git fetch`. Because each root commit has a
+        // different tree (different ROOT_MARKER content) *and* a different
+        // message, the two repos' root SHAs diverge even when they run in the
+        // same wall-clock second — so the histories share no ancestor.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host = tmp.path().join("host");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&host).expect("mk host");
+        std::fs::create_dir_all(&other).expect("mk other");
+        init_repo_with_marker(&host, "host-root");
+        init_repo_with_marker(&other, "other-root");
+
+        // Fetch the `other` repo's main into `host` as a disjoint ref.
+        run_git_in(
+            &host,
+            &[
+                "fetch",
+                other.to_str().expect("utf8"),
+                "main:refs/heads/disjoint",
+            ],
+        );
+
+        // Sanity: the two root SHAs must actually differ; otherwise the test
+        // is testing the wrong thing (a shared root = shared ancestor).
+        let host_root = git_stdout_in(&host, &["rev-parse", "main"]);
+        let other_root = git_stdout_in(&host, &["rev-parse", "disjoint"]);
+        assert_ne!(
+            host_root, other_root,
+            "test precondition: the two roots must differ",
+        );
+
+        // when: we ask for merge-base of two refs with no shared history
+        let cwd = CwdGuard::enter(&host);
+        let err = merge_base("main", "disjoint").expect_err("must fail");
+        drop(cwd);
+
+        // then: the error calls out the no-common-ancestor case
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("merge-base") || msg.contains("common ancestor"),
+            "error should name merge-base / ancestor: {msg}"
+        );
+    }
+
+    #[test]
+    fn should_list_shas_in_author_order_via_reverse_flag() {
+        // given: a `feature` branch with three commits on top of `main`, in a
+        // known author order a → b → c (so git's default newest-first would
+        // return c, b, a; the `--reverse` flag flips it back to a, b, c)
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        init_repo(dir);
+        let base = git_stdout_in(dir, &["rev-parse", "HEAD"]);
+        run_git_in(dir, &["checkout", "-b", "feature"]);
+        let sha_a = commit_file(dir, "a.txt", "a\n", "a");
+        let sha_b = commit_file(dir, "b.txt", "b\n", "b");
+        let sha_c = commit_file(dir, "c.txt", "c\n", "c");
+
+        // when: we list `base..HEAD`
+        let cwd = CwdGuard::enter(dir);
+        let shas = log_shas_range(&base, "HEAD").expect("range must resolve");
+        drop(cwd);
+
+        // then: order is a, b, c — the "order I committed them" mental model
+        assert_eq!(shas, vec![sha_a, sha_b, sha_c]);
     }
 }

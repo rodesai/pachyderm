@@ -67,6 +67,18 @@ Shell-expand with `$(cargo run -p recall-cli -- init ...)`. Optional flags:
 `.agent-sessions`). `--agent` / `--model` also read `RECALL_AGENT` /
 `RECALL_MODEL` from the environment.
 
+**Orchestrator-supplied ULIDs.** When the Orchestrator hands you a 26-char
+ULID in your task brief, pass it through with `--session <ulid>`:
+
+```
+cargo run -p recall-cli -- init --session 01JSBY1W1CMBRKNPMQRXY3VF0B --tag worker-1
+```
+
+The session directory is named after the pinned ULID and
+`metadata.session_id` matches in one shot — no `init` + `mv` + `sed`
+three-step dance. The `--session` value-parser rejects malformed ULIDs at
+argv time, so a typo fails loudly before anything touches the filesystem.
+
 **During work.** Append a timestamped block to `log.md`:
 
 ```
@@ -95,16 +107,34 @@ and hand-edit the generated bullets into a proper summary before committing.
 **After each commit.** Stamp git SHAs into `metadata.commit_shas`:
 
 ```
-cargo run -p recall-cli -- link-commits
+cargo run -p recall-cli -- link-commits --all-on-branch [--append]
 ```
 
-Default: runs `git log --format=%H --since=<cutoff> HEAD` where `<cutoff>`
-is `metadata.started_at` (override with `--since <rfc3339>`) and
-replace-writes the resulting list wholesale. Pass positional SHAs to
-override the git-log derivation (each must match `^[0-9a-f]{7,40}$`).
-`--append` unions the derived list into the existing `commit_shas` instead
-of replacing — existing entries keep their positions, new ones are appended
-in order.
+For a worker PR on a feature branch, `--all-on-branch` is the default
+ergonomic choice. It derives SHAs from `git rev-list --reverse --no-merges
+<merge-base(HEAD, main)>..HEAD` — every commit on your branch past main, in
+the order you committed them, independent of wall-clock timestamps. Pair it
+with `--append` so re-running the command merges with existing
+`commit_shas` and no-ops when the SHAs are already known. The branch's
+main-branch name defaults to `main`; use `--main-branch <NAME>` for repos
+that call it `master` or `trunk`.
+
+Alternative source-of-truth strategies (mutually exclusive via a clap
+`ArgGroup`):
+
+- **Explicit SHAs.** Pass positional `<sha>...` (each matching
+  `^[0-9a-f]{7,40}$`). Overrides the derivation entirely — useful when
+  cherry-picking specific commits into a session that crosses branches.
+- **Custom window with `--since`.** `--since <rfc3339>` (or bare, no flag)
+  runs `git log --format=%H --since=<cutoff> HEAD`. Defaults to
+  `metadata.started_at` when no flag is set. Advanced: the `started_at`
+  cutoff post-dates any commit made seconds before `recall init` ran, so
+  prefer `--all-on-branch` for the worker-PR case; `--since` is for custom
+  windows that don't align with a branch's lifetime.
+
+`--append` unions any derivation into the existing `commit_shas` instead of
+replacing — existing entries keep their positions, new ones are appended in
+order. Without `--append`, the list is replaced wholesale.
 
 **Dogfood rules.**
 
@@ -115,12 +145,11 @@ in order.
   them otherwise.
 - Don't delete existing session dirs; a future nightly cleanup job handles
   retention (`PLAN.md` §3.2).
-- If `metadata.json` ever needs a hand-edit, re-run `recall link-commits
-  --session <ulid> --append` against the session to re-validate as a
-  non-destructive side effect (the `--append` union is a no-op when no new
-  SHAs landed). `log` / `summarize` / `link-commits` all re-validate
-  `metadata.json` before writing, so pick the one that's closest to a no-op
-  for your state.
+- `log` / `summarize` / `link-commits` all re-validate `metadata.json`
+  before writing, so any of them doubles as a no-op revalidator if a
+  hand-edit ever slipped in. `recall link-commits --all-on-branch
+  --append` is the cleanest of the three — `--append` merges with existing
+  and no-ops when SHAs are already known.
 
 **Schema reference.** `schemas/session.v1.json` is the frozen v1 contract
 (`$defs` for ULID + `commit_sha` shapes). The M0-2 validator crate
