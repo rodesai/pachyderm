@@ -17,7 +17,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) (owner: worker-1, branch: recall/cli-summarize, merged 2026-04-19 @ 1fdb833)
 - [x] M0-6 `recall link-commits` subcommand (§3.7) (owner: worker-1, branch: recall/cli-link-commits, merged 2026-04-19 @ 2e6d3c0)
 - [x] M0-7 Toolchain bump 1.82 → 1.88 + remove edition-2024 workarounds (owner: worker-1, branch: recall/toolchain-bump-185, merged 2026-04-19 @ b197fb4)
-- [>] M0-8 Toolchain bump 1.88 → 1.94 (opendata-ingest requires `Duration::from_mins`, stabilized in 1.91; upstream Dockerfile targets 1.94) (owner: worker-1, branch: recall/toolchain-bump-194)
+- [R] M0-8 Toolchain bump 1.88 → 1.94 (owner: worker-1, branch: recall/toolchain-bump-194)
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
