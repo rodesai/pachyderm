@@ -13,7 +13,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1, merged 2026-04-19 @ a646277)
 - [x] M0-2 JSON Schema validator + ULID helper crate (§3.1) (owner: worker-1, branch: recall/schema-validator-crate, merged 2026-04-19 @ e8e3d23)
 - [x] M0-3 `recall init` subcommand (§3.7) (owner: worker-1, branch: recall/cli-init, merged 2026-04-19 @ 85bb1f7)
-- [>] M0-4 `recall log` subcommand (§3.7) [depends: M0-3] (owner: worker-1, branch: recall/cli-log)
+- [R] M0-4 `recall log` subcommand (§3.7) [depends: M0-3] (owner: worker-1, branch: recall/cli-log)
 - [ ] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-3]
 - [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-3]
 
@@ -35,7 +35,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5]
 
 ## M3 — Query Service + `recall query`
-- [>] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) [depends: M0-0] (owner: worker-2, branch: recall/query-service-skeleton)
+- [R] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) [depends: M0-0] (owner: worker-2, branch: recall/query-service-skeleton)
 - [ ] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) [depends: M3-1, M2-3]
 - [ ] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) [depends: M3-1, M2-4]
 - [ ] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3]
@@ -43,7 +43,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M3-6 `recall query` CLI (§3.7) [depends: M3-4]
 
 ## M4 — GitHub issue poller
-- [>] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) [depends: M0-0] (owner: worker-3, branch: recall/issue-poller)
+- [R] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) [depends: M0-0] (owner: worker-3, branch: recall/issue-poller)
 - [ ] M4-2 `POST /v1/issues` endpoint in Ingestion Service (§3.4) [depends: M1-3]
 - [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2]
 
