@@ -379,3 +379,108 @@ fn should_append_from_file_flag() {
         "file body must appear verbatim in log.md: {log}"
     );
 }
+
+// ────────────────────────── `recall summarize` ──────────────────────────
+
+#[test]
+fn should_summarize_via_recall_summarize_after_init_and_log() {
+    // given: an initialized session with two log entries
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let session_dir = recall_init(tmp.path());
+    let ulid = session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let out_a = run_recall(tmp.path(), &["log", "--session", &ulid, "first entry"]);
+    assert!(out_a.status.success(), "log a failed");
+    let out_b = run_recall(tmp.path(), &["log", "--session", &ulid, "second entry"]);
+    assert!(out_b.status.success(), "log b failed");
+
+    // when: we run `recall summarize --from-log --session <ulid>`
+    let output = run_recall(tmp.path(), &["summarize", "--from-log", "--session", &ulid]);
+
+    // then: success, stdout is the session dir, and summary.md carries the
+    // generated-on line plus one bullet per log entry
+    assert!(
+        output.status.success(),
+        "recall summarize failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), session_dir.to_string_lossy());
+
+    let summary = fs::read_to_string(session_dir.join("summary.md")).expect("read summary.md");
+    assert!(summary.starts_with("# Summary\n"), "prefix: {summary}");
+    assert!(
+        summary.contains("recall summarize --from-log"),
+        "generated-on banner: {summary}"
+    );
+    assert!(
+        summary.contains("Session covered 2 logged events:"),
+        "count line: {summary}"
+    );
+    assert!(summary.contains("\n- first entry\n"), "bullet 1: {summary}");
+    assert!(
+        summary.contains("\n- second entry\n"),
+        "bullet 2: {summary}"
+    );
+}
+
+#[test]
+fn should_require_from_log_flag() {
+    // given: an initialized session
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _session = recall_init(tmp.path());
+
+    // when: we run `recall summarize` with no `--from-log`
+    let output = run_recall(tmp.path(), &["summarize"]);
+
+    // then: clap refuses the invocation and names the missing flag
+    assert!(
+        !output.status.success(),
+        "recall summarize must require --from-log"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--from-log") || stderr.contains("from-log"),
+        "error should mention --from-log: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_resolve_latest_session_when_session_flag_omitted() {
+    // given: two initialized sessions, separated by enough time for mtime
+    // ordering to be stable; the second session gets a log entry
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let _first = recall_init(tmp.path());
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = recall_init(tmp.path());
+    let second_ulid = second.file_name().unwrap().to_string_lossy().to_string();
+    let log_out = run_recall(
+        tmp.path(),
+        &["log", "--session", &second_ulid, "latest-session entry"],
+    );
+    assert!(log_out.status.success(), "seed log on second failed");
+
+    // when: we run `recall summarize --from-log` without `--session`
+    let output = run_recall(tmp.path(), &["summarize", "--from-log"]);
+
+    // then: success, stdout is the SECOND session dir, and only that
+    // session's summary.md is populated
+    assert!(
+        output.status.success(),
+        "recall summarize failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert_eq!(printed.trim(), second.to_string_lossy());
+    let summary = fs::read_to_string(second.join("summary.md")).expect("read");
+    assert!(
+        summary.contains("\n- latest-session entry\n"),
+        "bullet for the entry: {summary}"
+    );
+}

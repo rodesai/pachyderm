@@ -4,11 +4,12 @@ use clap::{Parser, Subcommand};
 
 use crate::commands::init::{self, InitArgs};
 use crate::commands::log::{self, LogArgs};
+use crate::commands::summarize::{self, SummarizeArgs};
 
 /// `recall` — CLI for managing agent session artifacts.
 ///
-/// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 adds
-/// `log`; M0-5 `summarize` and M0-6 `link-commits` come next.
+/// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 added
+/// `log`, M0-5 adds `summarize`; M0-6 `link-commits` comes next.
 #[derive(Debug, Parser)]
 #[command(
     name = "recall",
@@ -30,6 +31,11 @@ pub enum Command {
     /// Append a timestamped message to a session's `log.md`.
     #[command(about = "Append a message to a session's log.md")]
     Log(LogArgs),
+
+    /// Draft `summary.md` from the session's `log.md`. The AI-assisted path
+    /// is a future task; the `--from-log` flag is required today.
+    #[command(about = "Draft summary.md from log.md")]
+    Summarize(SummarizeArgs),
 }
 
 /// Dispatch a parsed CLI invocation to the appropriate subcommand.
@@ -37,5 +43,6 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Init(args) => init::run(args),
         Command::Log(args) => log::run(args),
+        Command::Summarize(args) => summarize::run(args),
     }
 }
