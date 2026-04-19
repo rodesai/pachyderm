@@ -50,7 +50,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
 
 ## M5 — Dogfood
-- [>] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) [depends: M0-3, M0-4, M0-5, M0-6] (owner: worker-1, branch: recall/claude-md-session-workflow)
+- [R] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) [depends: M0-3, M0-4, M0-5, M0-6] (owner: worker-1, branch: recall/claude-md-session-workflow)
 - [ ] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6]
 - [ ] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6]
 
