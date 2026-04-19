@@ -24,9 +24,9 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
 - [x] M1-3 Ingestion Service `POST /v1/sessions` → `RecallIngestor` trait + MockIngestor wiring (§3.4) **partial** (owner: worker-1, branch: recall/ingestion-sessions-wiring, merged 2026-04-19 @ d0c6aac) — real Ingestor wire-up deferred to M1-3b pending toolchain decision.
-- [>] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait (owner: worker-1, branch: recall/ingestion-opendata-ingestor-2)
+- [R] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait (owner: worker-1, branch: recall/ingestion-opendata-ingestor-2)
 - [x] M1-4 Consumer skeleton: `Collector::next_batch` loop + BatchSource trait seam (§3.5) (owner: worker-3, branch: recall/consumer-skeleton, merged 2026-04-19 @ dcb5ce8)
-- [>] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1] (owner: worker-3, branch: recall/consumer-s3-ddb)
+- [R] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1] (owner: worker-3, branch: recall/consumer-s3-ddb)
 - [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
 - [ ] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) [depends: M1-5, M1-6]
 
