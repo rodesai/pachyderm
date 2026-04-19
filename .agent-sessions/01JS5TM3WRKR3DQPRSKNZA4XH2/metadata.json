@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS5TM3WRKR3DQPRSKNZA4XH2",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T00:00:00Z",
+  "finished_at": "2026-04-19T00:00:00Z",
+  "commit_shas": ["ac4ef6e9404610150bee639f1d31c47bd157190f"],
+  "parent_session_id": null,
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/compose-skeleton",
+  "tags": ["worker-3", "phase-1", "M1-1"],
+  "ingested": false
+}

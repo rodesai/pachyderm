@@ -1,0 +1,89 @@
+# Per-PR CI for Recall, Phase 1.
+#
+# Scope: build/test the Rust workspace and smoke the local compose stack.
+# Out of scope: AWS / Pulumi / deploy — Phase 2 only. Neither job uses any
+# secret besides the built-in `GITHUB_TOKEN`.
+
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust (fmt / clippy / test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rust-version: 1.82.0
+          components: rustfmt, clippy
+
+      - name: cargo fmt
+        run: cargo fmt -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  compose-smoke:
+    name: compose smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Bring up compose stack
+        run: docker compose -f compose/docker-compose.yml up -d
+
+      - name: Wait for services to be healthy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          deadline=$(( SECONDS + 60 ))
+          services=(recall-minio recall-dynamodb recall-opendata-vector)
+
+          while (( SECONDS < deadline )); do
+            all_healthy=true
+            for svc in "${services[@]}"; do
+              # For services with a healthcheck, docker reports
+              # "healthy"; for those without one it reports "none".
+              status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$svc" 2>/dev/null || echo "missing")
+              if [[ "$status" != "healthy" ]]; then
+                all_healthy=false
+                echo "[$SECONDS s] $svc: $status"
+              fi
+            done
+            if $all_healthy; then
+              echo "All services healthy."
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "Timed out waiting for services to become healthy." >&2
+          docker compose -f compose/docker-compose.yml ps
+          docker compose -f compose/docker-compose.yml logs --tail=100
+          exit 1
+
+      - name: Show compose state
+        if: always()
+        run: docker compose -f compose/docker-compose.yml ps
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f compose/docker-compose.yml down -v

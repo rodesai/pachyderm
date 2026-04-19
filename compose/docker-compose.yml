@@ -1,0 +1,91 @@
+# Recall Phase 1 local stack.
+#
+# All services sit on the `recall` bridge network so that Recall services
+# (added in later milestones) can reach them by service name.
+#
+# Bring up:   docker compose -f compose/docker-compose.yml up -d
+# Tear down:  docker compose -f compose/docker-compose.yml down
+# Reset:      docker compose -f compose/docker-compose.yml down -v
+
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    container_name: recall-minio
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    networks:
+      - recall
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    container_name: recall-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - recall
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        mc alias set local http://minio:9000 minioadmin minioadmin &&
+        mc mb --ignore-existing local/recall-ingest local/recall-raw
+    restart: "no"
+
+  dynamodb:
+    image: amazon/dynamodb-local:2.5.2
+    container_name: recall-dynamodb
+    command: -jar DynamoDBLocal.jar -inMemory -sharedDb
+    ports:
+      - "8000:8000"
+    networks:
+      - recall
+    healthcheck:
+      # dynamodb-local has no curl/wget baked in; the image ships a JRE that
+      # exposes /dev/tcp via bash, but the simplest portable probe is a TCP
+      # socket check from within the container. We use bash's /dev/tcp.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8000 && exec 3<&- && exec 3>&-"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  opendata-vector:
+    # NOTE: This image tag is a best-guess placeholder. The opendata-oss
+    # organization has not yet published an `opendata-vector` container
+    # image as of this writing; revisit when M2-3 lands and the upstream
+    # publishes a tagged release. See compose/README.md.
+    image: ghcr.io/opendata-oss/opendata-vector:latest
+    container_name: recall-opendata-vector
+    ports:
+      - "7700:7700"
+    networks:
+      - recall
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7700/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+networks:
+  recall:
+    driver: bridge
+    name: recall
+
+volumes:
+  minio-data:
+    name: recall-minio-data
