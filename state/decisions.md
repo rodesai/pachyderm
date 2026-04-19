@@ -77,3 +77,32 @@ the Orchestrator's process, not just one-off goodwill). (4) The
 `should_validate_own_session_metadata` test pattern that worker-1
 introduced in M0-2 is a useful regression guard and should be mirrored
 by future workers once the CLI lands an ergonomic way to do so.
+
+## 2026-04-19: Shared types straddling crate boundaries live in `recall-common` with snake_case serde
+**Context:** Wave-3 surfaced a concrete instance of the "where does
+this type go?" question: M2-1 defined `Chunk` / `ChunkSource` locally
+inside `recall-embed::chunk` with kebab-case serde tags, while M2-2
+placed the same types in `recall-common` with snake_case tags. Both
+workers were acting in good faith — the brief for M2-2 explicitly
+promoted the types into `recall-common`, and worker-2 had no
+authoritative location to reach for when M2-1 was in flight. PLAN.md
+§3.5 names the vector-DB `source_type` values as
+`session_summary` / `session_prompt` / `session_log_chunk` / `issue`
+(snake_case), which disambiguates the casing.
+**Decision:** Any type whose logical owner would be more than one
+crate (e.g., the chunker produces it, the embedder and vector writer
+both consume it) defaults to `recall-common`. Serde casing is
+snake_case unless a specific external contract says otherwise (the
+`source_type` values in PLAN.md §3.5 being the current example). New
+crates that need such types add `recall-common = { path = "../recall-common" }`
+to their `[dependencies]` and re-export from their lib root rather
+than redefining.
+**Consequences:** (1) Future Orchestrator briefs route shared types to
+`recall-common` by default, eliminating the ambiguity worker-2 hit.
+(2) When two concurrent workers still land divergent local copies of a
+shared type, Reviewer treats the crate without the `recall-common`
+location as approve-with-note and specifies the mechanical
+rebase-to-common in the approval note — round-tripping the worker is
+not proportionate given this decision now exists as priors. (3)
+`recall-common` may grow as more shared types land; that is expected
+and does not itself warrant a new decision entry.
