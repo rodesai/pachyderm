@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS6H6WRKR2D3PNQRJMYZ4F0G",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T03:10:00Z",
+  "finished_at": "2026-04-19T03:35:00Z",
+  "commit_shas": ["95801f3"],
+  "parent_session_id": null,
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/ci-vector-tolerance",
+  "tags": ["worker-2", "phase-1", "m1-1a"],
+  "ingested": false
+}

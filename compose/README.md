@@ -66,7 +66,9 @@ cp compose/.env.example compose/.env
   revised when M2-3 lands and the upstream tags a real release. Until
   then, expect the `compose up` to fail on that one service when pulling
   — MinIO + DynamoDB will still come up cleanly and are sufficient for
-  M1-2's work.
+  M1-2's work. CI's `compose-smoke` job currently ignores the health of
+  the `opendata-vector` service because the upstream image is unpublished;
+  M2-3 will flip this to required once the real image exists.
 - **DynamoDB Local is in-memory.** State is wiped on container restart;
   that matches Phase 1's "reset is cheap" posture.
 - **MinIO volume.** `minio-data` persists across `down`; use `down -v`

@@ -49,17 +49,23 @@ jobs:
       - name: Bring up compose stack
         run: docker compose -f compose/docker-compose.yml up -d
 
-      - name: Wait for services to be healthy
+      - name: Wait for required services to be healthy
         shell: bash
         run: |
           set -euo pipefail
 
+          # Whitelist of services that MUST reach `healthy` for CI to pass.
+          # `minio-init` is a one-shot (mc mb) and exits 0 — not included.
+          # `opendata-vector` is a placeholder image that is not yet
+          # published upstream; its health is checked separately in a
+          # tolerated follow-up step. See M1-1a / compose/README.md.
+          required=(recall-minio recall-dynamodb)
+
           deadline=$(( SECONDS + 60 ))
-          services=(recall-minio recall-dynamodb recall-opendata-vector)
 
           while (( SECONDS < deadline )); do
             all_healthy=true
-            for svc in "${services[@]}"; do
+            for svc in "${required[@]}"; do
               # For services with a healthcheck, docker reports
               # "healthy"; for those without one it reports "none".
               status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$svc" 2>/dev/null || echo "missing")
@@ -69,16 +75,37 @@ jobs:
               fi
             done
             if $all_healthy; then
-              echo "All services healthy."
+              echo "All required services healthy."
               exit 0
             fi
             sleep 3
           done
 
-          echo "Timed out waiting for services to become healthy." >&2
+          echo "Timed out waiting for required services to become healthy." >&2
           docker compose -f compose/docker-compose.yml ps
           docker compose -f compose/docker-compose.yml logs --tail=100
           exit 1
+
+      - name: Check opendata-vector placeholder (tolerated)
+        # The upstream `ghcr.io/opendata-oss/opendata-vector:latest` image
+        # is not yet published; M2-3 will swap in the real image and flip
+        # this step to a required gate. Until then we merely surface the
+        # state as a warning so PRs are not blocked on it.
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          ps_out=$(docker compose -f compose/docker-compose.yml ps opendata-vector 2>&1 || true)
+          echo "$ps_out"
+
+          status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' recall-opendata-vector 2>/dev/null || echo "missing")
+          echo "opendata-vector status: $status"
+
+          if [[ "$status" != "healthy" && "$status" != "running" ]]; then
+            echo "::warning::opendata-vector placeholder image not healthy — revisit after M2-3"
+            exit 1
+          fi
 
       - name: Show compose state
         if: always()
