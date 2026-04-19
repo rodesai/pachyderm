@@ -29,6 +29,18 @@ pub struct Chunk {
     pub source: ChunkSource,
 }
 
+impl Chunk {
+    /// Construct a chunk from its three components. Keeps call sites tight
+    /// without exposing mutable field access.
+    pub fn new_content(content: impl Into<String>, index: usize, source: ChunkSource) -> Self {
+        Self {
+            content: content.into(),
+            index,
+            source,
+        }
+    }
+}
+
 /// Categorizes the document this chunk came from. Maps 1:1 to the
 /// `source_type` vector-attribute values called out in `PLAN.md` §3.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

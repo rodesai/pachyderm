@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS6K2WR2EMBDCRSKN5PNQXY0",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T16:00:00Z",
+  "finished_at": "2026-04-19T16:40:00Z",
+  "commit_shas": ["bcce9b1"],
+  "parent_session_id": "01JS6JRCHW3TKR4QMPN5BV0AXY",
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/embedder-mock",
+  "tags": ["worker-2", "phase-1", "m2-1"],
+  "ingested": false
+}
