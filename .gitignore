@@ -11,3 +11,7 @@ target/
 
 # Local env (compose secrets land later)
 .env
+
+# Claude Code harness state (worktrees, scheduled-task lock) — the RLM
+# runner lives here; it must never be committed.
+.claude/
