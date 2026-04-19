@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS8R4RCHW4TKN5QMPR6BV1AX",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T16:30:00Z",
+  "finished_at": "2026-04-19T16:50:00Z",
+  "commit_shas": ["85bb1f7", "9afb72d", "539d585"],
+  "parent_session_id": "01JS6JRCHW3TKR4QMPN5BV0AXY",
+  "repo": "rodesai/pachyderm",
+  "branch": "main",
+  "tags": ["orchestrator", "phase-1", "tick-004", "merge-wave-3"],
+  "ingested": false
+}
