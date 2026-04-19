@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/recall-common", "crates/recall-schema"]
+members = ["crates/recall-common", "crates/recall-schema", "ingestion-service"]
 
 [workspace.package]
 edition = "2021"
@@ -32,3 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 jsonschema = "0.18"
 once_cell = "1"
+axum = "0.7"
+tower = "0.5"
+tower-http = { version = "0.5", features = ["trace"] }
+hyper = "1"
+subtle = "2.5"
