@@ -14,8 +14,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-2 JSON Schema validator + ULID helper crate (§3.1) (owner: worker-1, branch: recall/schema-validator-crate, merged 2026-04-19 @ e8e3d23)
 - [x] M0-3 `recall init` subcommand (§3.7) (owner: worker-1, branch: recall/cli-init, merged 2026-04-19 @ 85bb1f7)
 - [x] M0-4 `recall log` subcommand (§3.7) (owner: worker-1, branch: recall/cli-log, merged 2026-04-19 @ bf62c7a)
-- [>] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-3] (owner: worker-1, branch: recall/cli-summarize)
-- [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5]
+- [x] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) (owner: worker-1, branch: recall/cli-summarize, merged 2026-04-19 @ 1fdb833)
+- [>] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5] (owner: worker-1, branch: recall/cli-link-commits)
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
@@ -44,8 +44,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 
 ## M4 — GitHub issue poller
 - [x] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) (owner: worker-3, branch: recall/issue-poller, merged 2026-04-19 @ 907da1f)
-- [>] M4-1a `GithubClient` `Debug` impl must redact `token` (follow-up from M4-1 review) (owner: worker-2, branch: recall/github-client-debug-redact)
-- [>] M4-2a `POST /v1/issues` endpoint skeleton in Ingestion Service (stub + request types, 501 until M1-3 lands the `Ingestor::ingest` wiring) (§3.4) [depends: M1-2] (owner: worker-3, branch: recall/ingestion-issues-stub)
+- [x] M4-1a `GithubClient` `Debug` impl redacts `token` (owner: worker-2, branch: recall/github-client-debug-redact, merged 2026-04-19 @ 01bc1a1)
+- [x] M4-2a `POST /v1/issues` endpoint skeleton in Ingestion Service (stub + request types, 501 until M1-3 lands the `Ingestor::ingest` wiring) (§3.4) (owner: worker-3, branch: recall/ingestion-issues-stub, merged 2026-04-19 @ 4266c50)
 - [ ] M4-2b `POST /v1/issues` full wiring → `Ingestor::ingest` (§3.4) [depends: M4-2a, M1-3]
 - [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
 
