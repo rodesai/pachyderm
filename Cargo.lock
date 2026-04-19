@@ -1161,6 +1161,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "query-service"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "axum-test",
+ "bytes",
+ "hyper",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
