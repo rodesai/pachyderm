@@ -21,7 +21,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
-- [ ] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2, **blocked-on-upstream**: opendata-ingest crate publish status — see `state/blocked.md`]
+- [>] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2] (owner: worker-1, branch: recall/ingestion-sessions-wiring) — unblocked 2026-04-19 via decisions.md "opendata-ingest consumed as a git dep against main"
 - [ ] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3]
 - [ ] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1]
 - [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
@@ -52,7 +52,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 ## M5 — Dogfood
 - [x] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) (owner: worker-1, branch: recall/claude-md-session-workflow, merged 2026-04-19 @ 82e82a6)
 - [x] M5-1a `recall init --session <ulid>` flag (owner: worker-2, branch: recall/cli-init-session-flag, merged 2026-04-19 @ 66f1ad6)
-- [R] M5-1b `recall link-commits --all-on-branch` + CLAUDE.md §3.7 touch-up (reviewer-recommended option B for the started_at timing gap) [depends: M0-6] (owner: worker-1, branch: recall/cli-link-commits-all-on-branch)
+- [x] M5-1b `recall link-commits --all-on-branch` + CLAUDE.md touch-up (owner: worker-1, branch: recall/cli-link-commits-all-on-branch, merged 2026-04-19 @ eded923)
 - [ ] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6]
 - [ ] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6]
 
