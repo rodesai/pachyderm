@@ -15,7 +15,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-3 `recall init` subcommand (§3.7) (owner: worker-1, branch: recall/cli-init, merged 2026-04-19 @ 85bb1f7)
 - [x] M0-4 `recall log` subcommand (§3.7) (owner: worker-1, branch: recall/cli-log, merged 2026-04-19 @ bf62c7a)
 - [x] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) (owner: worker-1, branch: recall/cli-summarize, merged 2026-04-19 @ 1fdb833)
-- [>] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5] (owner: worker-1, branch: recall/cli-link-commits)
+- [R] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-5] (owner: worker-1, branch: recall/cli-link-commits)
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
