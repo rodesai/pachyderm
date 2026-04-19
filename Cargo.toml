@@ -7,6 +7,7 @@ members = [
     "crates/recall-embed",
     "crates/recall-schema",
     "ingestion-service",
+    "issue-poller",
     "query-service",
 ]
 
@@ -52,3 +53,9 @@ async-trait = "0.1"
 sha2 = "0.10"
 rand = "0.8"
 rand_chacha = "0.3"
+# Pinned to 0.11 (not 0.12) because rustc/cargo 1.82 (per
+# `rust-toolchain.toml`) doesn't yet stabilize the `edition2024` Cargo feature
+# that reqwest 0.12's transitive deps (notably `indexmap` 2.14) now require.
+# Bump to 0.12 in the same PR that lifts the toolchain to >= 1.85.
+# rustls-tls only — we deliberately avoid native-tls / system OpenSSL.
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls", "gzip"] }

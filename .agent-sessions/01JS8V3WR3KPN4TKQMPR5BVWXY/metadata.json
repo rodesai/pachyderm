@@ -1,0 +1,14 @@
+{
+  "session_id": "01JS8V3WR3KPN4TKQMPR5BVWXY",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T17:30:00Z",
+  "finished_at": "2026-04-19T18:15:00Z",
+  "commit_shas": ["bb18e91"],
+  "parent_session_id": null,
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/issue-poller",
+  "tags": ["worker-3", "phase-1", "m4-1"],
+  "ingested": false
+}
