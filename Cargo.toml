@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/recall-common", "crates/recall-schema", "ingestion-service"]
+members = ["cli", "crates/recall-common", "crates/recall-schema", "ingestion-service"]
 
 [workspace.package]
 edition = "2021"
@@ -37,3 +37,5 @@ tower = "0.5"
 tower-http = { version = "0.5", features = ["trace"] }
 hyper = "1"
 subtle = "2.5"
+clap = { version = "4", features = ["derive", "env"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
