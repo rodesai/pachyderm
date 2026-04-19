@@ -9,6 +9,7 @@
 //! sleeps when close to exhaustion so that a naive poll loop doesn't burn
 //! through the hourly quota.
 
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -27,12 +28,27 @@ const MAX_ERROR_BODY_BYTES: usize = 2048;
 /// Constructed once per poll run. `http` is cheap to clone (it's an `Arc`
 /// internally) but we don't share it across runs — the whole point of the
 /// poller is that each invocation is a fresh process.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually so the GitHub token never leaks into log
+/// output (tracing spans, panic messages, test diff prints). Mirrors the
+/// pattern `query-service`'s `AuthState` uses; reviewer tick-004 flagged the
+/// prior auto-derived `Debug` as a non-blocking post-merge follow-up.
+#[derive(Clone)]
 #[allow(clippy::module_name_repetitions)] // public name is fixed by the task spec
 pub struct GithubClient {
     http: reqwest::Client,
     token: String,
     base: Url,
+}
+
+impl fmt::Debug for GithubClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GithubClient")
+            .field("http", &self.http)
+            .field("base", &self.base)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl GithubClient {
@@ -348,6 +364,28 @@ mod tests {
             }
             other => panic!("expected Upstream, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn should_redact_token_from_debug_output() {
+        // given: a client built with a sentinel token that must never appear
+        // in `{:?}` output.
+        let sentinel = "SECRET-TOKEN-THAT-MUST-NOT-APPEAR";
+        let base = Url::parse("https://api.github.com/").unwrap();
+        let c = GithubClient::with_base(sentinel.to_owned(), base).unwrap();
+
+        // when
+        let dbg = format!("{c:?}");
+
+        // then
+        assert!(
+            dbg.contains("<redacted>"),
+            "expected Debug output to contain `<redacted>`, got: {dbg}"
+        );
+        assert!(
+            !dbg.contains(sentinel),
+            "Debug output leaked the sentinel token: {dbg}"
+        );
     }
 
     #[tokio::test]

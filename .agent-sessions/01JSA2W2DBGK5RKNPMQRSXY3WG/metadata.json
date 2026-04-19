@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSA2W2DBGK5RKNPMQRSXY3WG",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T18:40:00Z",
+  "commit_shas": [
+    "09e0b93"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/github-client-debug-redact",
+  "tags": [
+    "worker-2",
+    "phase-1",
+    "m4-1a"
+  ],
+  "ingested": false
+}
