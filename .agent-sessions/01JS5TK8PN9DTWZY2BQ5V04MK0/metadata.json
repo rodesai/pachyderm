@@ -10,6 +10,5 @@
   "repo": "responsive-dev/pachyderm",
   "branch": "main",
   "tags": ["orchestrator", "phase-1", "tick-001", "bootstrap"],
-  "ingested": false,
-  "notes": "Hand-created per EXECUTION.md §0 / §6 — the `recall` CLI and schema freeze (M0-1/M0-2) don't exist yet, so fields match the provisional PLAN.md §3.1 shape. Orchestrator will re-validate after M0-2 lands."
+  "ingested": false
 }
