@@ -11,7 +11,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 ## M0 — CLI + schema
 - [x] M0-0 Cargo workspace + `CLAUDE.md` conventions (§8, §3.7) (owner: worker-1, branch: recall/bootstrap-cargo-workspace, merged 2026-04-19 @ 0d86543)
 - [x] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1, merged 2026-04-19 @ a646277)
-- [>] M0-2 JSON Schema validator + ULID helper crate (§3.1) [depends: M0-0, M0-1] (owner: worker-1, branch: recall/schema-validator-crate)
+- [R] M0-2 JSON Schema validator + ULID helper crate (§3.1) [depends: M0-0, M0-1] (owner: worker-1, branch: recall/schema-validator-crate)
 - [ ] M0-3 `recall init` subcommand (§3.7) [depends: M0-2]
 - [ ] M0-4 `recall log` subcommand (§3.7) [depends: M0-2]
 - [ ] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-2]
@@ -19,8 +19,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 
 ## M1 — Compose + Ingestion + Consumer
 - [x] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton, merged 2026-04-19 @ 534bfe8)
-- [>] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance)
-- [>] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) [depends: M0-0] (owner: worker-3, branch: recall/ingestion-service-skeleton)
+- [R] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance)
+- [R] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) [depends: M0-0] (owner: worker-3, branch: recall/ingestion-service-skeleton)
 - [ ] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2]
 - [ ] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3]
 - [ ] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1]
