@@ -9,8 +9,8 @@ Each `[>]`/`[R]`/`[x]` line ends with `(owner: worker-N, branch: recall/…)`.
 Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 
 ## M0 — CLI + schema
-- [>] M0-0 Cargo workspace + `CLAUDE.md` conventions (§8, §3.7) (owner: worker-1, branch: recall/bootstrap-cargo-workspace)
-- [>] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1)
+- [R] M0-0 Cargo workspace + `CLAUDE.md` conventions (§8, §3.7) (owner: worker-1, branch: recall/bootstrap-cargo-workspace)
+- [R] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1)
 - [ ] M0-2 JSON Schema validator + ULID helper crate (§3.1) [depends: M0-0, M0-1]
 - [ ] M0-3 `recall init` subcommand (§3.7) [depends: M0-2]
 - [ ] M0-4 `recall log` subcommand (§3.7) [depends: M0-2]
@@ -18,7 +18,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-2]
 
 ## M1 — Compose + Ingestion + Consumer
-- [>] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton)
+- [R] M1-1 `compose/docker-compose.yml` skeleton (MinIO, DynamoDB Local, opendata-vector) + CI workflow stub (§5) (owner: worker-3, branch: recall/compose-skeleton)
 - [ ] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) [depends: M0-0]
 - [ ] M1-3 Ingestion Service `POST /v1/sessions` → `Ingestor::ingest` wiring (§3.4) [depends: M1-2, M0-2]
 - [ ] M1-4 Consumer skeleton: `Collector::next_batch` loop, no S3/DDB/embed yet (§3.5) [depends: M1-3]
