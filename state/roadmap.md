@@ -51,7 +51,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 
 ## M5 — Dogfood
 - [x] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) (owner: worker-1, branch: recall/claude-md-session-workflow, merged 2026-04-19 @ 82e82a6)
-- [R] M5-1a `recall init --session <ulid>` flag (reviewer-flagged UX fixup from M5-1 dogfooding) [depends: M0-3] (owner: worker-2, branch: recall/cli-init-session-flag)
+- [x] M5-1a `recall init --session <ulid>` flag (owner: worker-2, branch: recall/cli-init-session-flag, merged 2026-04-19 @ 66f1ad6)
+- [>] M5-1b `recall link-commits --all-on-branch` + CLAUDE.md §3.7 touch-up (reviewer-recommended option B for the started_at timing gap) [depends: M0-6] (owner: worker-1, branch: recall/cli-link-commits-all-on-branch)
 - [ ] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6]
 - [ ] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6]
 
