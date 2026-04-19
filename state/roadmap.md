@@ -12,7 +12,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M0-0 Cargo workspace + `CLAUDE.md` conventions (§8, §3.7) (owner: worker-1, branch: recall/bootstrap-cargo-workspace, merged 2026-04-19 @ 0d86543)
 - [x] M0-1 Freeze `schemas/session.v1.json` + fixtures (§3.1) (owner: worker-2, branch: recall/schema-session-v1, merged 2026-04-19 @ a646277)
 - [x] M0-2 JSON Schema validator + ULID helper crate (§3.1) (owner: worker-1, branch: recall/schema-validator-crate, merged 2026-04-19 @ e8e3d23)
-- [>] M0-3 `recall init` subcommand (§3.7) [depends: M0-2] (owner: worker-1, branch: recall/cli-init)
+- [R] M0-3 `recall init` subcommand (§3.7) [depends: M0-2] (owner: worker-1, branch: recall/cli-init)
 - [ ] M0-4 `recall log` subcommand (§3.7) [depends: M0-3]
 - [ ] M0-5 `recall summarize --from-log` stub, no AI yet (§3.7) [depends: M0-3]
 - [ ] M0-6 `recall link-commits` subcommand (§3.7) [depends: M0-3]
@@ -28,8 +28,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [ ] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) [depends: M1-5, M1-6]
 
 ## M2 — Embeddings + vector + commit GSI
-- [>] M2-1 `Embedder` trait + `MockEmbedder` (deterministic hash-based) (§3.5) [depends: M0-0] (owner: worker-2, branch: recall/embedder-mock)
-- [>] M2-2 Token-aware chunker: `summary`/`prompt` single-chunk, `log` 1000-token overlap-100 (§3.5) [depends: M0-0] (owner: worker-3, branch: recall/chunker)
+- [R] M2-1 `Embedder` trait + `MockEmbedder` (deterministic hash-based) (§3.5) [depends: M0-0] (owner: worker-2, branch: recall/embedder-mock)
+- [R] M2-2 Token-aware chunker: `summary`/`prompt` single-chunk, `log` 1000-token overlap-100 (§3.5) [depends: M0-0] (owner: worker-3, branch: recall/chunker)
 - [ ] M2-3 Consumer wires embedder + opendata-vector upsert (§3.5) [depends: M2-1, M2-2, M1-5]
 - [ ] M2-4 `commit_to_sessions` GSI + per-commit vector fan-out per §3.8 (§3.5) [depends: M1-5]
 - [ ] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5]
