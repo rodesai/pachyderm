@@ -55,6 +55,13 @@ jobs:
       RECALL_DDB_ENDPOINT: http://localhost:8000
       RECALL_DDB_SESSIONS_TABLE: recall_sessions
       RECALL_VECTOR_ENDPOINT: http://localhost:7700
+      # M5-3: query-service endpoint + port. 8081 is the compose-stack
+      # default (ingestion owns 8080). Shared-secret bearer token is
+      # distinct from the ingestion one so rotating one doesn't touch
+      # the other.
+      RECALL_QUERY_URL: http://localhost:8081
+      RECALL_QUERY_PORT: "8081"
+      RECALL_QUERY_AUTH_SECRET: ci-test-secret
       # Ingestion-service config.
       RECALL_INGESTION_AUTH_SECRET: ci-test-secret
       RECALL_INGESTION_REPO_DEFAULT: test/repo
@@ -64,7 +71,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: minioadmin
       AWS_REGION: us-east-1
       AWS_ALLOW_HTTP: "true"
-      RUST_LOG: info,recall=debug,ingestion_service=debug,recall_consumer=debug
+      RUST_LOG: info,recall=debug,ingestion_service=debug,recall_consumer=debug,query_service=debug
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -114,12 +121,42 @@ jobs:
           docker compose -f compose/docker-compose.yml logs --tail=100
           exit 1
 
-      - name: Check opendata-vector placeholder (tolerated)
-        # The upstream `ghcr.io/opendata-oss/opendata-vector:latest` image
-        # is not yet published; M2-3 will swap in the real image and flip
-        # this step to a required gate. Until then we merely surface the
-        # state as a warning so PRs are not blocked on it.
-        continue-on-error: true
+      - name: Preflight opendata-vector upstream image
+        # M5-3 exit-gate note: `cargo check -p opendata-vector` has been
+        # passing since M0-8 / M3-2, but the upstream
+        # `ghcr.io/opendata-oss/opendata-vector:latest` container image
+        # was still unpublished as of this worker's dogfood run (registry
+        # returned `NAME_UNKNOWN`). When the image is unavailable we can
+        # still run the S3 + DDB half of the smoke but the new vector +
+        # query-roundtrip assertions (compose-smoke steps 7-9) must be
+        # skipped — otherwise the job fails on a known-missing dep.
+        #
+        # This preflight probes the image manifest via `docker manifest
+        # inspect`; on failure it exports `SKIP_VECTOR_ASSERTIONS=1`
+        # (read by compose-smoke as `COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS`)
+        # so the downstream run step degrades gracefully. When the
+        # upstream publishes a real image, this step will succeed and
+        # the full Phase 1 exit-gate round-trip runs.
+        id: vector_preflight
+        shell: bash
+        run: |
+          set -uo pipefail
+          if docker manifest inspect ghcr.io/opendata-oss/opendata-vector:latest >/dev/null 2>&1; then
+            echo "opendata-vector image available — running full M5-3 round-trip"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::opendata-vector image ghcr.io/opendata-oss/opendata-vector:latest is unpublished — skipping M5-3 vector + query assertions (S3 + DDB still enforced)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check opendata-vector container (required when image is published)
+        # With the upstream image published (vector_preflight.skip=false),
+        # this step is REQUIRED — M5-3's vector-upsert + recall-query
+        # assertions depend on the container being healthy. When
+        # vector_preflight.skip=true we keep the old tolerated
+        # behaviour; the compose-smoke binary degrades via
+        # COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS.
+        if: steps.vector_preflight.outputs.skip != 'true'
         shell: bash
         run: |
           set -uo pipefail
@@ -131,8 +168,23 @@ jobs:
           echo "opendata-vector status: $status"
 
           if [[ "$status" != "healthy" && "$status" != "running" ]]; then
-            echo "::warning::opendata-vector placeholder image not healthy — revisit after M2-3"
+            echo "::error::opendata-vector container is not healthy — M5-3 vector-upsert assertion will fail"
             exit 1
+          fi
+
+      - name: Check opendata-vector placeholder (tolerated, image missing)
+        # Mirror of the pre-M5-3 behaviour when the upstream image is
+        # still unpublished. Kept as a warning so the job log still
+        # records the state of the placeholder image.
+        if: steps.vector_preflight.outputs.skip == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' recall-opendata-vector 2>/dev/null || echo "missing")
+          echo "opendata-vector status: $status"
+          if [[ "$status" != "healthy" && "$status" != "running" ]]; then
+            echo "::warning::opendata-vector placeholder image not healthy — M5-3 assertions already skipped (see preflight)"
           fi
 
       - name: Build workspace binaries
@@ -140,11 +192,14 @@ jobs:
         # processes come up fast. `--bin` caps the build to what we
         # actually exercise; pre-building here also warms the cargo
         # cache for the `cargo run --bin compose-smoke` step below.
+        # M5-3 adds query-service to the background-services set, so it
+        # joins the pre-build list.
         run: |
           cargo build \
             --bin recall \
             --bin ingestion-service \
             --bin recall-consumer \
+            --bin query-service \
             --bin compose-smoke
 
       - name: Start ingestion-service (background)
@@ -171,9 +226,27 @@ jobs:
           echo $! > .smoke-logs/recall-consumer.pid
           echo "recall-consumer PID: $(cat .smoke-logs/recall-consumer.pid)"
 
+      - name: Start query-service (background)
+        # M5-3: the recall-query round-trip (compose-smoke steps 8-9)
+        # depends on query-service being reachable at RECALL_QUERY_URL.
+        # Port 8081 + shared secret are pinned via the job-level env.
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke-logs
+          nohup cargo run --quiet --bin query-service \
+            > .smoke-logs/query-service.log 2>&1 &
+          echo $! > .smoke-logs/query-service.pid
+          echo "query-service PID: $(cat .smoke-logs/query-service.pid)"
+
       - name: Run compose-smoke harness
         # The harness itself waits for /healthz (up to 60s) and polls
         # DDB for the landed row — no explicit sleep needed here.
+        # COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS is exported from the
+        # vector_preflight step's output so the harness skips the M5-3
+        # vector + query round-trip when the upstream image is missing.
+        env:
+          COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS: ${{ steps.vector_preflight.outputs.skip }}
         run: cargo run --quiet --bin compose-smoke
 
       - name: Show compose state
@@ -194,11 +267,11 @@ jobs:
         if: failure()
         run: docker compose -f compose/docker-compose.yml logs --tail=200
 
-      - name: Dump ingestion-service + consumer logs on failure
+      - name: Dump ingestion-service + consumer + query-service logs on failure
         if: failure()
         shell: bash
         run: |
-          for f in .smoke-logs/ingestion-service.log .smoke-logs/recall-consumer.log; do
+          for f in .smoke-logs/ingestion-service.log .smoke-logs/recall-consumer.log .smoke-logs/query-service.log; do
             if [[ -f "$f" ]]; then
               echo "===== $f (tail) ====="
               tail -n 200 "$f" || true
@@ -210,7 +283,10 @@ jobs:
         shell: bash
         run: |
           set +e
-          for pidfile in .smoke-logs/ingestion-service.pid .smoke-logs/recall-consumer.pid; do
+          # M5-3 adds query-service to the background set — tear it
+          # down alongside ingestion-service and recall-consumer so the
+          # runner doesn't leak processes between jobs.
+          for pidfile in .smoke-logs/ingestion-service.pid .smoke-logs/recall-consumer.pid .smoke-logs/query-service.pid; do
             if [[ -f "$pidfile" ]]; then
               pid=$(cat "$pidfile")
               echo "killing $pidfile -> $pid"

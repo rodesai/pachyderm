@@ -38,6 +38,11 @@ aws-sdk-dynamodb = { workspace = true }
 # recall-schema gives us `new_ulid()` for the fake session and the
 # frozen session.v1.json shape for fake metadata.
 recall-schema = { path = "../crates/recall-schema" }
+# M5-3: compose-smoke deserializes `recall query --json` stdout into a
+# local wire-compat `QueryResponse` struct. Same layering rationale as
+# the CLI — compose-smoke is upstream of query-service, so we redefine
+# the response shape here rather than path-depping the service crate.
+serde = { workspace = true }
 # JSON encoding for the fake `metadata.json` we drop into the temp
 # session dir before shelling out to `recall push`.
 serde_json = { workspace = true }

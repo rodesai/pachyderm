@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSK8W2ESMY6NPMQRT7VF1BCK",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T12:30:00Z",
+  "commit_shas": [
+    "4bddb43ba9f951123612544b5665739f08c74f39"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/compose-smoke-e2e",
+  "tags": [
+    "worker-2",
+    "m5-3",
+    "phase-1-exit-gate"
+  ],
+  "ingested": false
+}

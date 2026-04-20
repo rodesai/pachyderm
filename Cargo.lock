@@ -1033,6 +1033,7 @@ dependencies = [
  "aws-sdk-s3",
  "recall-schema",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

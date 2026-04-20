@@ -13,9 +13,13 @@
 # Env overrides (optional, defaults below):
 #   RECALL_INGESTION_AUTH_SECRET   default: ci-test-secret
 #   RECALL_INGESTION_REPO_DEFAULT  default: test/repo
+#   RECALL_QUERY_AUTH_SECRET       default: ci-test-secret
+#   COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS  set to 1 to skip M5-3
+#     vector + query round-trip when opendata-vector is unavailable.
 #
-# Exits 0 on success, non-zero on any step failure. Logs for the two
-# background processes land in `.smoke-logs/`.
+# Exits 0 on success, non-zero on any step failure. Logs for the three
+# background processes (ingestion-service, recall-consumer, query-service)
+# land in `.smoke-logs/`.
 
 set -euo pipefail
 
@@ -33,11 +37,16 @@ export RECALL_S3_BUCKET_RAW="${RECALL_S3_BUCKET_RAW:-recall-raw}"
 export RECALL_DDB_ENDPOINT="${RECALL_DDB_ENDPOINT:-http://localhost:8000}"
 export RECALL_DDB_SESSIONS_TABLE="${RECALL_DDB_SESSIONS_TABLE:-recall_sessions}"
 export RECALL_VECTOR_ENDPOINT="${RECALL_VECTOR_ENDPOINT:-http://localhost:7700}"
+# M5-3: query-service runs on 8081 (ingestion owns 8080); shared-secret
+# is distinct so rotating one leaves the other intact.
+export RECALL_QUERY_URL="${RECALL_QUERY_URL:-http://localhost:8081}"
+export RECALL_QUERY_PORT="${RECALL_QUERY_PORT:-8081}"
+export RECALL_QUERY_AUTH_SECRET="${RECALL_QUERY_AUTH_SECRET:-ci-test-secret}"
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-minioadmin}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-minioadmin}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_ALLOW_HTTP="${AWS_ALLOW_HTTP:-true}"
-export RUST_LOG="${RUST_LOG:-info,recall=debug,ingestion_service=debug,recall_consumer=debug}"
+export RUST_LOG="${RUST_LOG:-info,recall=debug,ingestion_service=debug,recall_consumer=debug,query_service=debug}"
 
 # Resolve the workspace root from this script's location so the script
 # runs correctly no matter where the caller invokes it from.
@@ -52,9 +61,10 @@ mkdir -p "$LOG_DIR"
 # ---------- Teardown trap ----------
 # Kill background processes + compose stack on exit / interrupt. Wrap
 # individual kills with `|| true` so one missing process doesn't abort
-# the rest of the teardown.
+# the rest of the teardown. M5-3 adds query-service to the list.
 INGESTION_PID=""
 CONSUMER_PID=""
+QUERY_PID=""
 cleanup() {
   local rc=$?
   echo "[smoke] tearing down (rc=$rc)"
@@ -70,6 +80,12 @@ cleanup() {
     kill "$CONSUMER_PID" 2>/dev/null
     sleep 1
     kill -9 "$CONSUMER_PID" 2>/dev/null
+  fi
+  if [[ -n "$QUERY_PID" ]] && kill -0 "$QUERY_PID" 2>/dev/null; then
+    echo "[smoke] stopping query-service ($QUERY_PID)"
+    kill "$QUERY_PID" 2>/dev/null
+    sleep 1
+    kill -9 "$QUERY_PID" 2>/dev/null
   fi
   docker compose -f "$COMPOSE_FILE" down -v
   exit "$rc"
@@ -107,12 +123,13 @@ fi
 # Build the binaries up front so background launches don't race with
 # compilation (the smoke binary itself runs for 30–90s depending on
 # DDB poll cadence; interleaving compilation + background services
-# turns flaky).
-echo "[smoke] cargo build --bin recall --bin ingestion-service --bin recall-consumer --bin compose-smoke"
+# turns flaky). M5-3 adds query-service to the set.
+echo "[smoke] cargo build --bin recall --bin ingestion-service --bin recall-consumer --bin query-service --bin compose-smoke"
 cargo build \
   --bin recall \
   --bin ingestion-service \
   --bin recall-consumer \
+  --bin query-service \
   --bin compose-smoke
 
 # ---------- 4. Launch background services ----------
@@ -123,6 +140,10 @@ INGESTION_PID=$!
 echo "[smoke] launching recall-consumer"
 cargo run --quiet --bin recall-consumer > "$LOG_DIR/recall-consumer.log" 2>&1 &
 CONSUMER_PID=$!
+
+echo "[smoke] launching query-service"
+cargo run --quiet --bin query-service > "$LOG_DIR/query-service.log" 2>&1 &
+QUERY_PID=$!
 
 # ---------- 5. Run the smoke ----------
 # The harness waits for /healthz internally, so we don't need to
