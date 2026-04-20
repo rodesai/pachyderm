@@ -3266,6 +3266,7 @@ dependencies = [
  "hyper 1.9.0",
  "recall-common",
  "recall-embed",
+ "recall-schema",
  "reqwest",
  "serde",
  "serde_json",

@@ -35,15 +35,16 @@ async-trait = { workspace = true }
 reqwest = { workspace = true }
 # M3-3: commit branch reads from the `recall_sessions` DDB table (base
 # table + `commit_to_sessions` GSI — written by consumer/src/writer.rs).
-# M3-4: S3 excerpt fetch reads the raw `{type}/{repo}/{source_id}/{document_id}.json`
-# objects the consumer writes (see `consumer/src/writer.rs::Entry::s3_key`).
-# Endpoint URL is injected via env; no cloud creds, same shape as consumer.
+# M3-4 / M3-5: S3 read paths for excerpt decoration + full-document streaming
+# against the `recall-raw` bucket the Consumer puts to. Endpoint URL via env.
 aws-config = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 futures = { workspace = true }
 recall-common = { path = "../crates/recall-common" }
 recall-embed = { path = "../crates/recall-embed" }
+# M3-5: ULID validation for the `GET /v1/sessions/{id}` path param.
+recall-schema = { path = "../crates/recall-schema" }
 
 # NOTE: axum-test 17.x requires axum 0.8; we pin to 16.x to stay compatible
 # with our `axum = "0.7"` workspace dep. Bump both in lockstep in a later

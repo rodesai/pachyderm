@@ -3,9 +3,9 @@ use std::sync::Arc;
 use axum_test::TestServer;
 use query_service::types::ContextResult;
 use query_service::{
-    router_with_state, AppState, AuthState, DdbSessionsClient, HttpVectorSearchClient,
-    MockDdbSessionsClient, MockS3ExcerptClient, MockVectorSearchClient, S3ExcerptClient, SearchHit,
-    SessionMatch, VectorSearchClient,
+    router_with_state, AppState, AuthState, DdbSessionsClient, HttpVectorSearchClient, IssueDetail,
+    MockDdbSessionsClient, MockS3ExcerptClient, MockS3RawClient, MockVectorSearchClient,
+    S3ExcerptClient, S3RawClient, SearchHit, SessionDetail, SessionMatch, VectorSearchClient,
 };
 use recall_embed::{Embedder, MockEmbedder};
 use serde_json::{json, Value};
@@ -27,6 +27,7 @@ fn server_with_clients(
         vector_client,
         ddb_client,
         Arc::new(MockS3ExcerptClient::new()),
+        Arc::new(MockS3RawClient::new()),
     )
 }
 
@@ -34,6 +35,7 @@ fn server_with_all(
     vector_client: Arc<dyn VectorSearchClient>,
     ddb_client: Arc<dyn DdbSessionsClient>,
     s3_client: Arc<dyn S3ExcerptClient>,
+    s3_raw_client: Arc<dyn S3RawClient>,
 ) -> TestServer {
     let state = AppState::new(
         AuthState::new("test-secret"),
@@ -41,6 +43,7 @@ fn server_with_all(
         vector_client,
         ddb_client,
         s3_client,
+        s3_raw_client,
     );
     TestServer::new(router_with_state(state)).expect("build TestServer")
 }
@@ -460,6 +463,7 @@ async fn should_return_500_when_embedder_fails() {
         Arc::new(MockVectorSearchClient::new()),
         Arc::new(MockDdbSessionsClient::new()),
         Arc::new(MockS3ExcerptClient::new()),
+        Arc::new(MockS3RawClient::new()),
     );
     let server = TestServer::new(router_with_state(state)).expect("build TestServer");
 
@@ -972,7 +976,7 @@ async fn should_return_merged_results_with_excerpts_from_s3() {
                 r#"{"summary":"the COMMIT session linked sha-aaa"}"#,
             ),
     );
-    let server = server_with_all(vector, ddb, s3);
+    let server = server_with_all(vector, ddb, s3, Arc::new(MockS3RawClient::new()));
 
     // when
     let response = server
@@ -1069,7 +1073,7 @@ async fn should_fallback_to_empty_excerpt_when_s3_fetch_fails() {
     let ddb = Arc::new(MockDdbSessionsClient::new());
     let s3: Arc<dyn S3ExcerptClient> =
         Arc::new(MockS3ExcerptClient::new().fail_for("01JS_X", "transient"));
-    let server = server_with_all(vector, ddb, s3);
+    let server = server_with_all(vector, ddb, s3, Arc::new(MockS3RawClient::new()));
 
     // when
     let response = server
@@ -1170,4 +1174,285 @@ async fn should_honor_k_across_merged_output() {
         top_ids.contains(&"01JS_SEM_A"),
         "0.9 semantic hit must survive truncate, got {top_ids:?}"
     );
+}
+// ---------------- M3-5 secondary endpoint tests ----------------
+
+/// A real 26-char Crockford Base32 ULID for test fixtures. Using the same
+/// ULID across session/detail/S3 seeding keeps the plumbing readable.
+const TEST_SESSION_ID: &str = "01JSJAW2XMEDS7RKNPMQRTV9BD";
+
+fn session_detail(session_id: &str, repo: &str) -> SessionDetail {
+    SessionDetail {
+        session_id: session_id.into(),
+        repo: repo.into(),
+        commit_shas: vec!["sha-aaa".into()],
+        started_at: "2026-04-19T00:00:00Z".into(),
+        finished_at: Some("2026-04-19T01:00:00Z".into()),
+        s3_prefix: Some(format!("session/{repo}/{session_id}/")),
+        tags: vec!["worker-2".into()],
+    }
+}
+
+fn issue_detail(repo: &str, number: u64) -> IssueDetail {
+    IssueDetail {
+        repo: repo.into(),
+        issue_number: number,
+        state: "open".into(),
+        labels: vec!["bug".into()],
+        updated_at: "2026-04-19T00:00:00Z".into(),
+        s3_key: format!("issue/{repo}/{number}/{number}.json"),
+    }
+}
+
+// ---- sessions endpoint ----
+
+#[tokio::test]
+async fn should_reject_unauth_on_get_session() {
+    // given
+    let server = server();
+
+    // when — no Authorization header
+    let response = server.get(&format!("/v1/sessions/{TEST_SESSION_ID}")).await;
+
+    // then
+    response.assert_status_unauthorized();
+    response.assert_json(&json!({ "error": "unauthorized" }));
+}
+
+#[tokio::test]
+async fn should_return_400_on_malformed_session_ulid() {
+    // given — ULID validation happens BEFORE any DDB lookup.
+    let server = server();
+
+    // when — 26-char string with a lowercase `i` (invalid Crockford char).
+    let response = server
+        .get("/v1/sessions/01J5T4R3KXBMZ7QV9N2WG8YDHi")
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status_bad_request();
+    let body: Value = response.json();
+    assert_eq!(body["error"], "invalid_session_id");
+}
+
+#[tokio::test]
+async fn should_return_404_when_session_not_found() {
+    // given — DDB mock has no seeded detail.
+    let server = server();
+
+    // when
+    let response = server
+        .get(&format!("/v1/sessions/{TEST_SESSION_ID}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::NOT_FOUND);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "not_found");
+}
+
+#[tokio::test]
+async fn should_return_session_json_when_session_exists() {
+    // given — DDB row + S3 object seeded.
+    let repo = "rodesai/pachyderm";
+    let body_bytes = br#"{"session_id":"01JSJAW2XMEDS7RKNPMQRTV9BD","summary":"hello"}"#;
+    let s3 = Arc::new(MockS3RawClient::new().with_object(
+        format!("session/{repo}/{TEST_SESSION_ID}/{TEST_SESSION_ID}.json"),
+        bytes::Bytes::from_static(body_bytes),
+    )) as Arc<dyn S3RawClient>;
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_session_details(vec![session_detail(TEST_SESSION_ID, repo)]),
+    );
+    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+
+    // when
+    let response = server
+        .get(&format!("/v1/sessions/{TEST_SESSION_ID}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["session_id"], TEST_SESSION_ID);
+    assert_eq!(body["summary"], "hello");
+}
+
+#[tokio::test]
+async fn should_stream_session_body_bytes_verbatim() {
+    // given — an opaque blob of known bytes. The endpoint must not
+    // re-encode, re-serialize, or otherwise perturb them.
+    let repo = "rodesai/pachyderm";
+    let known_bytes = br#"{"a":1,"b":[true,null,42],"c":"pachyderm"}"#;
+    let s3 = Arc::new(MockS3RawClient::new().with_object(
+        format!("session/{repo}/{TEST_SESSION_ID}/{TEST_SESSION_ID}.json"),
+        bytes::Bytes::from_static(known_bytes),
+    )) as Arc<dyn S3RawClient>;
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_session_details(vec![session_detail(TEST_SESSION_ID, repo)]),
+    );
+    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+
+    // when
+    let response = server
+        .get(&format!("/v1/sessions/{TEST_SESSION_ID}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let out_bytes = response.as_bytes();
+    assert_eq!(
+        &out_bytes[..],
+        &known_bytes[..],
+        "response body must be byte-identical to the seeded S3 object"
+    );
+}
+
+#[tokio::test]
+async fn should_return_500_when_session_ddb_fails() {
+    // given — DDB mock configured to fail.
+    let ddb = Arc::new(MockDdbSessionsClient::new().fail("simulated DDB outage"));
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .get(&format!("/v1/sessions/{TEST_SESSION_ID}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "internal_error");
+}
+
+// ---- issues endpoint ----
+
+#[tokio::test]
+async fn should_reject_unauth_on_get_issue() {
+    // given
+    let server = server();
+
+    // when — no Authorization header
+    let response = server.get("/v1/issues/rodesai/pachyderm/42").await;
+
+    // then
+    response.assert_status_unauthorized();
+    response.assert_json(&json!({ "error": "unauthorized" }));
+}
+
+#[tokio::test]
+async fn should_return_400_on_malformed_repo_slug() {
+    // given
+    let server = server();
+
+    // when — a non-numeric `issue_number` segment. Axum's typed Path
+    // extractor rejects the unparseable u64 with its own 400 before
+    // the handler runs.
+    let response = server
+        .get("/v1/issues/rodesai/pachyderm/not-a-number")
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status_bad_request();
+}
+
+#[tokio::test]
+async fn should_return_404_when_issue_not_found() {
+    // given — no issues seeded (production default: table not populated).
+    let server = server();
+
+    // when
+    let response = server
+        .get("/v1/issues/rodesai/pachyderm/9999")
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::NOT_FOUND);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "not_found");
+}
+
+#[tokio::test]
+async fn should_return_issue_json_when_issue_exists() {
+    // given — DDB mock seeded with an issue row + S3 mock seeded with
+    // the matching normalized issue JSON. Even though production's
+    // HttpDdbClient stub always returns None (see issues_endpoint
+    // module docs), the mock exercises the full handler flow so the
+    // scaffold is wired end-to-end for when the real write-path lands.
+    let repo = "rodesai/pachyderm";
+    let number: u64 = 42;
+    let issue = issue_detail(repo, number);
+    let body_bytes = br#"{"issue_number":42,"repo":"rodesai/pachyderm","title":"hello"}"#;
+    let s3 = Arc::new(
+        MockS3RawClient::new()
+            .with_object(issue.s3_key.clone(), bytes::Bytes::from_static(body_bytes)),
+    ) as Arc<dyn S3RawClient>;
+    let ddb = Arc::new(MockDdbSessionsClient::new().with_issues(vec![issue]));
+    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+
+    // when
+    let response = server
+        .get(&format!("/v1/issues/{repo}/{number}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    assert_eq!(body["issue_number"], 42);
+    assert_eq!(body["repo"], "rodesai/pachyderm");
+    assert_eq!(body["title"], "hello");
+}
+
+#[tokio::test]
+async fn should_return_404_when_issue_row_present_but_s3_missing() {
+    // given — DDB has the issue but S3 does not (eventual-consistency
+    // window / bucket-object deletion).
+    let repo = "rodesai/pachyderm";
+    let number: u64 = 7;
+    let issue = issue_detail(repo, number);
+    let ddb = Arc::new(MockDdbSessionsClient::new().with_issues(vec![issue]));
+    let server = server_with_all(
+        Arc::new(MockVectorSearchClient::new()),
+        ddb,
+        Arc::new(MockS3ExcerptClient::new()),
+        Arc::new(MockS3RawClient::new()),
+    );
+
+    // when
+    let response = server
+        .get(&format!("/v1/issues/{repo}/{number}"))
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::NOT_FOUND);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "not_found");
+}
+
+#[tokio::test]
+async fn should_return_500_when_issues_ddb_fails() {
+    // given
+    let ddb = Arc::new(MockDdbSessionsClient::new().fail("simulated DDB outage"));
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .get("/v1/issues/rodesai/pachyderm/1")
+        .add_header("authorization", "Bearer test-secret")
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "internal_error");
 }

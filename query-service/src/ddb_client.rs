@@ -72,6 +72,43 @@ pub struct SessionMatch {
     pub tags: Vec<String>,
 }
 
+/// Full session-row shape returned by [`DdbSessionsClient::get_session_by_id`].
+///
+/// Superset of [`SessionMatch`] — carries the same `repo / started_at /
+/// s3_prefix / tags` plus the per-session attributes the secondary
+/// `GET /v1/sessions/{id}` endpoint surfaces. Used by
+/// [`crate::sessions_endpoint`] to look up where in S3 the full document
+/// lives before streaming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionDetail {
+    pub session_id: String,
+    pub repo: String,
+    /// All commit SHAs this session was linked to — merged across the
+    /// session's fan-out rows. Empty when the session carries no commits
+    /// (e.g. a WIP session).
+    pub commit_shas: Vec<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub s3_prefix: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Full issue-row shape returned by [`DdbSessionsClient::get_issue_by_repo_and_number`].
+///
+/// Mirrors the `recall_issues` table in PLAN.md §3.5. The issues ingestion
+/// path (M4-2b → upstream → Consumer) does not yet populate this table —
+/// the secondary issues endpoint therefore always returns 404 until that
+/// path lands. See `crate::issues_endpoint` for the full rationale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueDetail {
+    pub repo: String,
+    pub issue_number: u64,
+    pub state: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+    pub s3_key: String,
+}
+
 /// Errors surfaced by a [`DdbSessionsClient`] impl.
 #[derive(Debug, Error)]
 pub enum DdbError {
@@ -98,6 +135,14 @@ pub enum DdbError {
 }
 
 /// Client seam between the Query Service commit branch and DDB.
+///
+/// Scope creep note: this trait now carries three methods (commit-branch
+/// GSI query + two secondary-endpoint point lookups). Per the task brief
+/// we intentionally extend [`DdbSessionsClient`] rather than introduce a
+/// second trait — all three methods are reads of the same DDB table
+/// (sessions base table + GSI), and the production impl shares a single
+/// `aws_sdk_dynamodb::Client`. If the issues path in M4-x later needs a
+/// separate DDB table connection, we'll split at that point.
 #[async_trait]
 pub trait DdbSessionsClient: Send + Sync {
     /// Query the `commit_to_sessions` GSI for every entry in `commits`,
@@ -109,6 +154,29 @@ pub trait DdbSessionsClient: Send + Sync {
         commits: &[String],
         repo: &str,
     ) -> Result<Vec<SessionMatch>, DdbError>;
+
+    /// Point-lookup the session identified by `session_id` on the base
+    /// table. Returns `Ok(None)` when no row carries that PK — the
+    /// sessions endpoint maps that to a 404. The consumer fans out one
+    /// row per `(session_id, commit_sha)` pair (see
+    /// `consumer/src/writer.rs::build_session_commit_item`); this method
+    /// merges the fan-out rows back into a single [`SessionDetail`] whose
+    /// `commit_shas` is the union across rows.
+    async fn get_session_by_id(&self, session_id: &str) -> Result<Option<SessionDetail>, DdbError>;
+
+    /// Point-lookup an issue by `(repo, issue_number)` on the
+    /// `recall_issues` table. The consumer does NOT yet populate this
+    /// table (M1-5 focused on sessions; the issues ingestion path via
+    /// M4-2b → consumer is still in-flight), so this call currently
+    /// always resolves to `Ok(None)` in production. The mock seeds
+    /// canned rows for tests covering the endpoint scaffold; once the
+    /// issues write-path lands the production impl will do a real
+    /// `GetItem` — same interface.
+    async fn get_issue_by_repo_and_number(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<IssueDetail>, DdbError>;
 }
 
 /// Default request timeout for the DDB SDK.
@@ -334,6 +402,86 @@ impl DdbSessionsClient for HttpDdbClient {
         }
         Ok(out)
     }
+
+    async fn get_session_by_id(&self, session_id: &str) -> Result<Option<SessionDetail>, DdbError> {
+        // The base table has composite PK `(session_id, commit_sha)` with one
+        // row per linked commit. We `Query` the base table for the PK and
+        // collapse the fan-out rows into a single detail struct. Every
+        // fan-out row carries identical `repo / s3_prefix / started_at /
+        // finished_at / tags` (denormalized in the consumer), so we read
+        // those from the first row and union `commit_sha` across rows.
+        let out = self
+            .client
+            .query()
+            .table_name(&self.table)
+            .key_condition_expression("#sid = :sid")
+            .expression_attribute_names("#sid", "session_id")
+            .expression_attribute_values(":sid", AttributeValue::S(session_id.to_string()))
+            .send()
+            .await
+            .map_err(|e| DdbError::BatchGet {
+                table: self.table.clone(),
+                source: anyhow::Error::new(e),
+            })?;
+
+        // Filter out the `__CHECKPOINT__` sentinel row if it ever appears
+        // with a session_id PK (it doesn't under the current schema, but
+        // defensively skip anything without repo / s3_prefix).
+        let items: Vec<&HashMap<String, AttributeValue>> = out
+            .items()
+            .iter()
+            .filter(|item| get_s(item, "repo").is_some())
+            .collect();
+
+        if items.is_empty() {
+            return Ok(None);
+        }
+
+        let first = items[0];
+        let repo = get_s(first, "repo").unwrap_or("").to_string();
+        let started_at = get_s(first, "started_at").unwrap_or("").to_string();
+        let finished_at = get_s(first, "finished_at").map(str::to_string);
+        let s3_prefix = get_s(first, "s3_prefix").map(str::to_string);
+        let tags = get_string_list_tags(first);
+
+        // Union commit_shas across fan-out rows, preserving first-seen
+        // order and dropping the COMMIT_SHA_NONE sentinel the consumer
+        // writes for sessions with no commits.
+        let mut commit_shas: Vec<String> = Vec::new();
+        for item in &items {
+            if let Some(sha) = get_s(item, "commit_sha") {
+                if sha.is_empty() || sha.starts_with("__") {
+                    continue;
+                }
+                if !commit_shas.iter().any(|c| c == sha) {
+                    commit_shas.push(sha.to_string());
+                }
+            }
+        }
+
+        Ok(Some(SessionDetail {
+            session_id: session_id.to_string(),
+            repo,
+            commit_shas,
+            started_at,
+            finished_at,
+            s3_prefix,
+            tags,
+        }))
+    }
+
+    async fn get_issue_by_repo_and_number(
+        &self,
+        _repo: &str,
+        _issue_number: u64,
+    ) -> Result<Option<IssueDetail>, DdbError> {
+        // Issues ingestion + DDB write is a future milestone (see
+        // crate::issues_endpoint docs). Production resolves to `None`
+        // rather than hitting a table that doesn't exist — that yields
+        // a 404 at the endpoint, which is the correct "not found yet"
+        // behavior until the issues write-path lands.
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -387,6 +535,8 @@ pub struct MockDdbSessionsClient {
 struct MockInner {
     calls: Vec<MockDdbCall>,
     seeded: Vec<SessionMatch>,
+    seeded_details: Vec<SessionDetail>,
+    seeded_issues: Vec<IssueDetail>,
     fail: Option<String>,
 }
 
@@ -402,6 +552,24 @@ impl MockDdbSessionsClient {
     #[must_use]
     pub fn with_sessions(self, sessions: Vec<SessionMatch>) -> Self {
         self.inner.lock().expect("mock lock").seeded = sessions;
+        self
+    }
+
+    /// Seed the mock with [`SessionDetail`] rows for the
+    /// `GET /v1/sessions/{id}` endpoint. Each detail is looked up by
+    /// `session_id` on [`DdbSessionsClient::get_session_by_id`].
+    #[must_use]
+    pub fn with_session_details(self, details: Vec<SessionDetail>) -> Self {
+        self.inner.lock().expect("mock lock").seeded_details = details;
+        self
+    }
+
+    /// Seed the mock with [`IssueDetail`] rows for the
+    /// `GET /v1/issues/{repo}/{number}` endpoint. Each issue is looked
+    /// up by `(repo, issue_number)`.
+    #[must_use]
+    pub fn with_issues(self, issues: Vec<IssueDetail>) -> Self {
+        self.inner.lock().expect("mock lock").seeded_issues = issues;
         self
     }
 
@@ -463,6 +631,40 @@ impl DdbSessionsClient for MockDdbSessionsClient {
             })
             .collect();
         Ok(out)
+    }
+
+    async fn get_session_by_id(&self, session_id: &str) -> Result<Option<SessionDetail>, DdbError> {
+        let inner = self.inner.lock().expect("mock lock");
+        if let Some(msg) = &inner.fail {
+            return Err(DdbError::BatchGet {
+                table: "recall_sessions".to_string(),
+                source: anyhow::anyhow!("{msg}"),
+            });
+        }
+        Ok(inner
+            .seeded_details
+            .iter()
+            .find(|d| d.session_id == session_id)
+            .cloned())
+    }
+
+    async fn get_issue_by_repo_and_number(
+        &self,
+        repo: &str,
+        issue_number: u64,
+    ) -> Result<Option<IssueDetail>, DdbError> {
+        let inner = self.inner.lock().expect("mock lock");
+        if let Some(msg) = &inner.fail {
+            return Err(DdbError::BatchGet {
+                table: "recall_issues".to_string(),
+                source: anyhow::anyhow!("{msg}"),
+            });
+        }
+        Ok(inner
+            .seeded_issues
+            .iter()
+            .find(|i| i.repo == repo && i.issue_number == issue_number)
+            .cloned())
     }
 }
 

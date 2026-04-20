@@ -1,0 +1,17 @@
+{
+  "session_id": "01JSJAW2XMEDS7RKNPMQRTV9BD",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T10:21:33Z",
+  "commit_shas": [
+    "c5414235913322704cdca607533c80a42d4b8bcd"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/query-secondary-endpoints",
+  "tags": [
+    "worker-2",
+    "m3-5"
+  ],
+  "ingested": false
+}

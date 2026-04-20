@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use query_service::{
-    AppState, AuthState, HttpDdbClient, HttpS3ExcerptClient, HttpVectorSearchClient,
+    AppState, AuthState, HttpDdbClient, HttpS3ExcerptClient, HttpS3RawClient, HttpVectorSearchClient,
 };
 use recall_embed::MockEmbedder;
 
@@ -50,13 +50,19 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("build ddb sessions client")?,
     );
-    // M3-4: S3 excerpt client for the merge/decorate step. Reads
-    // RECALL_S3_ENDPOINT / RECALL_S3_BUCKET_RAW from env, aligning with
-    // consumer/src/writer.rs's `Writer::from_env`.
+    // M3-4 / M3-5: two S3 clients against the same bucket — excerpt-shaped
+    // decoration for the context merge, and raw-bytes streaming for the
+    // secondary detail endpoints. Same env vars
+    // (RECALL_S3_ENDPOINT / RECALL_S3_BUCKET_RAW) as consumer's `Writer`.
     let s3_client = Arc::new(
         HttpS3ExcerptClient::from_env()
             .await
             .context("build s3 excerpt client")?,
+    );
+    let s3_raw_client = Arc::new(
+        HttpS3RawClient::from_env()
+            .await
+            .context("build s3 raw client")?,
     );
     let state = AppState::new(
         AuthState::new(secret),
@@ -64,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
         vector_client,
         ddb_client,
         s3_client,
+        s3_raw_client,
     );
 
     let app = query_service::router_with_state(state);
