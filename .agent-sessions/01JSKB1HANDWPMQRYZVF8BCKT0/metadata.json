@@ -1,0 +1,20 @@
+{
+  "session_id": "01JSKB1HANDWPMQRYZVF8BCKT0",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T14:17:34Z",
+  "commit_shas": [
+    "3e39fbcc19b81c20e0c1309359eccf8ac5494b31",
+    "75a8bf6d1488b2f5a07aeb7bea4ff2e4c6964d6f",
+    "874c25009ef1ba40c959b81c49fc0bb43524eba5"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/phase-2-handoff",
+  "tags": [
+    "worker-1",
+    "h0",
+    "phase-2-handoff"
+  ],
+  "ingested": false
+}

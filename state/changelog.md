@@ -48,3 +48,4 @@ sandbox has no `gh` CLI and no authenticated remote.
 2026-04-20 M5-2 recall/claude-md-query-kickoff@f483efc — CLAUDE.md `## Context fetching` subsection: M3-6 flag list, PLAN §3.7 kickoff invocation, prefer-summaries guidance; doc-only, 382 workspace tests.
 2026-04-20 M5-3 recall/compose-smoke-e2e@2af30f5 — compose-smoke extended with full exit-gate round-trip (vector poll + `recall query --json` + `recall query --commits`); CI adds `vector_preflight` to short-circuit when upstream opendata-vector is unpublished; query-service as a nohup process; 10 new tests (392 workspace).
 2026-04-20 M5-3a recall/consumer-vector-repo-attr@a64b782 — Consumer stamps `repo` attribute on vector upserts (closes the M5-3 exit-gate bug: query-service filter was correct, Consumer was the broken side); 2 new tests (394 workspace). All M0–M5 now [x].
+2026-04-20 PHASE-1 main@3e39fbc — Phase 1 ships. 40 tasks [x], 394 workspace tests. Handoff to Phase 2 via EXECUTION-PHASE-2.md.
