@@ -41,9 +41,9 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) (owner: worker-2, branch: recall/query-service-skeleton, merged 2026-04-19 @ 500104d)
 - [x] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) (owner: worker-1, branch: recall/query-semantic-branch, merged 2026-04-20 @ 633c78f)
 - [x] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) (owner: worker-1, branch: recall/query-commit-branch, merged 2026-04-20 @ f72d2be)
-- [R] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3] (owner: worker-1, branch: recall/query-merge-rerank)
-- [R] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) [depends: M3-1, M1-5] (owner: worker-2, branch: recall/query-secondary-endpoints)
-- [ ] M3-6 `recall query` CLI (§3.7) [depends: M3-4]
+- [x] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) (owner: worker-1, branch: recall/query-merge-rerank, merged 2026-04-20 @ 7039ccf)
+- [x] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) (owner: worker-2, branch: recall/query-secondary-endpoints, merged 2026-04-20 @ 49c80fc)
+- [>] M3-6 `recall query` CLI (§3.7) [depends: M3-4] (owner: worker-1, branch: recall/cli-query)
 
 ## M4 — GitHub issue poller
 - [x] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) (owner: worker-3, branch: recall/issue-poller, merged 2026-04-19 @ 907da1f)
