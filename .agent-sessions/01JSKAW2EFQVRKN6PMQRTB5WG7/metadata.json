@@ -1,0 +1,20 @@
+{
+  "session_id": "01JSKAW2EFQVRKN6PMQRTB5WG7",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T14:00:00Z",
+  "commit_shas": [
+    "332e6c9239bbdea52115c5c39dd8ee075a7736c7"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/consumer-vector-repo-attr",
+  "tags": [
+    "worker-2",
+    "m5-3a",
+    "consumer",
+    "vector-client",
+    "repo-attr"
+  ],
+  "ingested": false
+}

@@ -866,6 +866,9 @@ async fn count_s3_objects(
 /// `document_id` client-side. This keeps step 7 independent of the
 /// repo-attribute question — it proves "the consumer upserted vectors for
 /// THIS session" and nothing else.
+// M5-3a landed: `fan_out_vectors` now also stamps `repo`, unblocking
+// steps 8-9's real query-service which applies `eq(repo, <slug>)`. Step 7
+// still filters source_type-only by design — see rationale above.
 async fn wait_for_vector_upsert(
     cfg: &SmokeConfig,
     document_id: &str,

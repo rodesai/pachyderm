@@ -27,6 +27,8 @@
 //!         "vector": [f32, f32, ...],      // REQUIRED; rejected if absent
 //!         "source_type": "session_summary"|...,
 //!         "document_id": "<document_id>",
+//!         "repo": "<owner>/<name>",        // M5-3a: stamped for
+//!                                          // query-service's eq(repo) filter
 //!         "commit_sha": "<sha>"            // optional; omitted when empty
 //!       }
 //!     }
@@ -71,6 +73,14 @@ pub struct Vector {
     /// The logical document id (ULID), copied onto every chunk-vector for
     /// commit-to-sessions joins in the Query Service.
     pub document_id: String,
+    /// Owner/name repo slug this vector belongs to (M5-3a). Stamped as the
+    /// `repo` vector-DB attribute so query-service's semantic search can
+    /// apply `eq(repo, <slug>)` (see
+    /// `query-service/src/vector_search.rs::build_filter_json`) without
+    /// matching cross-repo vectors. Threaded in from
+    /// [`SessionMetadata.repo`](recall_schema::SessionMetadata) by
+    /// [`fan_out_vectors`](crate::writer::fan_out_vectors).
+    pub repo: String,
     /// Commit SHA this vector represents, if the session had any. `None`
     /// means the session had an empty `commit_shas` list; the id then
     /// drops the trailing segment.
@@ -202,6 +212,11 @@ fn vector_to_wire(v: &Vector) -> VectorWire {
         "document_id".to_string(),
         Value::String(v.document_id.clone()),
     );
+    // M5-3a: stamp `repo` so query-service's semantic search filter
+    // (`eq(repo, <slug>)` in vector_search.rs::build_filter_json) matches.
+    // Without this attribute, every semantic query returned zero hits
+    // because the filter rejected every vector in the index.
+    attrs.insert("repo".to_string(), Value::String(v.repo.clone()));
     if let Some(sha) = &v.commit_sha {
         attrs.insert("commit_sha".to_string(), Value::String(sha.clone()));
     }
@@ -332,6 +347,7 @@ mod tests {
             id: id.into(),
             source_type: "session_summary".into(),
             document_id: "doc0".into(),
+            repo: "owner/repo".into(),
             commit_sha: sha.map(std::string::ToString::to_string),
             embedding: vec![0.1, 0.2, 0.3],
         }
@@ -411,6 +427,7 @@ mod tests {
             id: "doc0:1:abc".into(),
             source_type: "session_log_chunk".into(),
             document_id: "doc0".into(),
+            repo: "rodesai/pachyderm".into(),
             commit_sha: Some("abc1234".into()),
             embedding: vec![0.5, -0.5],
         };
@@ -428,6 +445,9 @@ mod tests {
         );
         assert_eq!(attrs["source_type"], "session_log_chunk");
         assert_eq!(attrs["document_id"], "doc0");
+        // M5-3a: repo attribute must be present so query-service's
+        // eq(repo, <slug>) filter matches this vector.
+        assert_eq!(attrs["repo"], "rodesai/pachyderm");
         assert_eq!(attrs["commit_sha"], "abc1234");
     }
 
@@ -438,6 +458,7 @@ mod tests {
             id: "doc0:0".into(),
             source_type: "session_summary".into(),
             document_id: "doc0".into(),
+            repo: "rodesai/pachyderm".into(),
             commit_sha: None,
             embedding: vec![0.1],
         };
@@ -452,6 +473,9 @@ mod tests {
             !attrs.contains_key("commit_sha"),
             "commit_sha must be absent when None"
         );
+        // M5-3a: repo must still be present even when commit_sha is None —
+        // the filter does not depend on commit presence.
+        assert_eq!(attrs["repo"], "rodesai/pachyderm");
     }
 
     #[test]

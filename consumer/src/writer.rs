@@ -354,9 +354,17 @@ impl Writer {
 /// `commit_sha = None` and id `{doc_id}:{chunk_index}`. This keeps the
 /// "every chunk is represented in the vector DB at least once" invariant
 /// even for sessions that haven't been linked to commits yet.
+///
+/// `repo` (M5-3a) is stamped onto every emitted [`Vector`] so
+/// `opendata-vector`'s index carries the attribute query-service filters on
+/// (`eq(repo, <slug>)` in `query-service/src/vector_search.rs`). Callers
+/// must thread `SessionMetadata.repo` straight through — it is NOT derived
+/// from the S3 key or anywhere else, so diverging from the session's repo
+/// would silently drop semantic-search results.
 pub(crate) fn fan_out_vectors(
     embeddings: &[(Chunk, Vec<f32>)],
     document_id: &str,
+    repo: &str,
     commit_shas: &[String],
 ) -> Vec<Vector> {
     if embeddings.is_empty() {
@@ -369,6 +377,7 @@ pub(crate) fn fan_out_vectors(
                 id: format!("{}:{}", document_id, chunk.index),
                 source_type: source_type_tag(chunk.source).to_string(),
                 document_id: document_id.to_string(),
+                repo: repo.to_string(),
                 commit_sha: None,
                 embedding: embedding.clone(),
             })
@@ -385,6 +394,7 @@ pub(crate) fn fan_out_vectors(
                 id: format!("{}:{}:{}", document_id, chunk.index, sha),
                 source_type: source_type_tag(chunk.source).to_string(),
                 document_id: document_id.to_string(),
+                repo: repo.to_string(),
                 commit_sha: Some(sha.clone()),
                 embedding: embedding.clone(),
             });
@@ -458,7 +468,7 @@ impl EntryWriter for Writer {
         // Step 3 — fan out per PLAN §3.8 option (b) and upsert. Empty
         // commit_shas → one vector per chunk with commit_sha=None;
         // non-empty → one vector per (chunk, commit_sha) pair.
-        let vectors = fan_out_vectors(&embeddings, &entry.document_id, &sm.commit_shas);
+        let vectors = fan_out_vectors(&embeddings, &entry.document_id, &sm.repo, &sm.commit_shas);
         if !vectors.is_empty() {
             self.vector_client
                 .upsert(&vectors)
@@ -924,6 +934,7 @@ impl EntryWriter for MockWriter {
             let vectors = fan_out_vectors(
                 &embeddings,
                 &entry.document_id,
+                &entry.session_metadata.repo,
                 &entry.session_metadata.commit_shas,
             );
             if !vectors.is_empty() {
@@ -1212,6 +1223,46 @@ mod tests {
         assert_eq!(all[0].commit_sha.as_deref(), Some("abc1234"));
         assert_eq!(all[1].commit_sha.as_deref(), Some("def5678"));
         assert_eq!(all[0].source_type, "session_summary");
+        // M5-3a: every upserted vector carries the session's repo slug so
+        // query-service's semantic filter `eq(repo, <slug>)` matches.
+        assert_eq!(all[0].repo, "rodesai/pachyderm");
+        assert_eq!(all[1].repo, "rodesai/pachyderm");
+    }
+
+    #[tokio::test]
+    async fn should_propagate_repo_through_writer_process_entry() {
+        // given — a session whose SessionMetadata.repo is a non-default
+        // slug. Drives the full MockWriter::process_entry pipeline (S3 →
+        // chunk → embed → vector) so the recorded MockVectorClient batch
+        // reflects exactly what the real writer would have upserted to
+        // opendata-vector. Covers the Writer::process_entry → fan_out_vectors
+        // → Vector.repo threading in one hop.
+        let (pip, vc) = pipeline(2);
+        let mock = MockWriter::new().with_pipeline(pip);
+        let mut sm = meta("01JSCF3W3RCXMSRKNPMQR4T5VF", &["abc1234", "def5678"]);
+        sm.repo = "acme-corp/recall".into();
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"summary body"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        mock.process_entry(&e, 0).await.expect("ok");
+
+        // then — every vector the writer handed to the vector client
+        // carries the session's repo. Two commits × one chunk = 2 rows.
+        let all = vc.all_vectors();
+        assert_eq!(all.len(), 2, "1 chunk * 2 commits = 2 vectors");
+        for v in &all {
+            assert_eq!(
+                v.repo, "acme-corp/recall",
+                "Writer::process_entry must thread SessionMetadata.repo into \
+                 every emitted Vector (M5-3a)"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1237,6 +1288,9 @@ mod tests {
         assert_eq!(all.len(), 1, "1 chunk * 0 commits → 1 vector with None");
         assert_eq!(all[0].id, "doc0:0");
         assert!(all[0].commit_sha.is_none());
+        // M5-3a: repo is stamped even when no commits are linked yet; a
+        // session with an empty commit_shas list still belongs to a repo.
+        assert_eq!(all[0].repo, "rodesai/pachyderm");
     }
 
     #[tokio::test]
@@ -1311,6 +1365,43 @@ mod tests {
     }
 
     #[test]
+    fn should_stamp_repo_attribute_on_all_vectors_in_batch() {
+        // given — a multi-chunk, multi-commit session. M5-3a's wedge:
+        // every emitted Vector (both the commit-fanned branch and the
+        // fallback none-commits branch below) must carry `repo`. A single
+        // missing entry would silently drop that (chunk, commit) pair
+        // from query-service's semantic-search results because
+        // build_filter_json emits `eq(repo, <slug>)`.
+        let c0 = Chunk::new_content("aaa", 0, ChunkSource::SessionLogChunk);
+        let c1 = Chunk::new_content("bbb", 1, ChunkSource::SessionLogChunk);
+        let embs: Vec<(Chunk, Vec<f32>)> = vec![(c0, vec![0.1]), (c1, vec![0.2])];
+        let commits = vec!["sha-a".to_string(), "sha-b".to_string()];
+
+        // when — N chunks × M commits = N*M vectors, plus a separate
+        // no-commits call to exercise the fallback branch.
+        let fanned = fan_out_vectors(&embs, "doc0", "rodesai/pachyderm", &commits);
+        let fallback = fan_out_vectors(&embs, "doc0", "rodesai/pachyderm", &[]);
+
+        // then — every vector in both batches carries the stamped repo,
+        // including the commit_sha=None fallback rows.
+        assert_eq!(fanned.len(), 4);
+        for v in &fanned {
+            assert_eq!(
+                v.repo, "rodesai/pachyderm",
+                "every commit-fanned vector must carry repo"
+            );
+        }
+        assert_eq!(fallback.len(), 2);
+        for v in &fallback {
+            assert_eq!(
+                v.repo, "rodesai/pachyderm",
+                "every fallback (None-commit) vector must carry repo"
+            );
+            assert!(v.commit_sha.is_none());
+        }
+    }
+
+    #[test]
     fn should_fan_out_vectors_chunk_major_when_multiple_commits() {
         // given — 2 chunks, 2 commit_shas. fan_out_vectors groups by chunk
         // so outputs are [c0/a, c0/b, c1/a, c1/b]. Keeps MockVectorClient
@@ -1321,7 +1412,7 @@ mod tests {
         let commits = vec!["a".to_string(), "b".to_string()];
 
         // when
-        let vecs = fan_out_vectors(&embs, "doc0", &commits);
+        let vecs = fan_out_vectors(&embs, "doc0", "owner/repo", &commits);
 
         // then
         assert_eq!(vecs.len(), 4);
@@ -1329,6 +1420,10 @@ mod tests {
         assert_eq!(vecs[1].id, "doc0:0:b");
         assert_eq!(vecs[2].id, "doc0:1:a");
         assert_eq!(vecs[3].id, "doc0:1:b");
+        // M5-3a: every vector in the fan-out carries the session's repo.
+        for v in &vecs {
+            assert_eq!(v.repo, "owner/repo");
+        }
     }
 
     #[test]
