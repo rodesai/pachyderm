@@ -130,3 +130,36 @@ first build after `cargo clean`; CI's `rust` job must tolerate this.
 guessing. (4) Phase 2 may switch to a pinned crates.io version once
 upstream publishes; that migration is cheap (one line in `Cargo.toml`)
 but belongs in Phase 2's loop.
+
+## 2026-04-20: Scope fence distinguishes AWS cloud wiring from compose-local SDK clients
+**Context:** M1-5 (`recall/consumer-s3-ddb`, worker-3) added `aws-sdk-s3`,
+`aws-sdk-dynamodb`, and `aws-config` to `[workspace.dependencies]` to
+talk to the compose stack's MinIO + DynamoDB-Local via endpoint-URL
+overrides — the literal path PLAN.md §3.5 prescribes (`s3.put_object` +
+`ddb.put_item`) and §5.1 names (MinIO bucket `recall-raw` +
+DynamoDB-Local container). But CLAUDE.md §"Phase 1 scope fence" and
+PLAN.md §6 both contain blanket wording that reads `Do NOT add … AWS
+SDK / aws-sdk-* dependencies`. A straight literal read of the fence
+would reject M1-5. A reading of the **intent** (no AWS cloud wiring —
+real accounts, IAM, real S3, Fargate, RDS, etc.) does not. M1-5 passed
+review on the intent reading.
+**Decision:** The Phase-1 scope fence bans **AWS cloud wiring**, not
+**AWS SDK client libraries**. Specifically, in scope for Phase 1:
+`aws-sdk-s3`, `aws-sdk-dynamodb`, `aws-config` (and analogous Azure /
+GCP SDK libs if we ever need them), constructed with endpoint-URL
+overrides pointing at compose-local services (MinIO, DynamoDB-Local).
+Out of scope for Phase 1: real AWS accounts, IAM policies, production
+S3 buckets, production DynamoDB tables, ECR, Fargate, RDS, and any
+Pulumi / CloudFormation / Terraform program that provisions those.
+The CLAUDE.md fence and PLAN.md §6 both need a one-line rewrite to
+reflect this (tracked as an Orchestrator follow-up in
+`state/review-queue.md` under the M1-5 approval).
+**Consequences:** (1) Future Reviewers use the intent reading when the
+literal wording and PLAN.md §3.5 disagree, and update this entry if
+the `aws-sdk-*` set ever needs to exclude a specific crate. (2) The
+Orchestrator's first next-tick action after merging M1-5 is the
+one-line CLAUDE.md + PLAN.md §6 rewrite; once that lands, future
+workers read a consistent fence and this decision becomes the
+confirmed-by-convention baseline. (3) Phase-2 scope stays untouched —
+Phase 2's roadmap (D0–D4) is still the place that provisions real
+AWS resources and is covered by `EXECUTION-PHASE-2.md` when written.
