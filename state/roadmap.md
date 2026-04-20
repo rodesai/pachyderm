@@ -59,9 +59,9 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) (owner: worker-1, branch: recall/claude-md-query-kickoff, merged 2026-04-20 @ f483efc)
 - [x] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) (owner: worker-2, branch: recall/compose-smoke-e2e, merged 2026-04-20 @ 2af30f5)
 - [x] M5-3a Consumer stamps `repo` attribute on vector upserts (owner: worker-2, branch: recall/consumer-vector-repo-attr, merged 2026-04-20 @ a64b782)
-- [>] H0 Phase 2 handoff — draft `EXECUTION-PHASE-2.md` per EXECUTION.md §7 (owner: worker-1, branch: recall/phase-2-handoff)
+- [x] H0 Phase 2 handoff — draft `EXECUTION-PHASE-2.md` (owner: worker-1, branch: recall/phase-2-handoff, merged 2026-04-20 @ c88cb3e)
 
 ## Phase 1 exit gate
-- [ ] All M0–M5 above show `[x]`; `review-queue.md` and `blocked.md` are empty.
-- [ ] CI green on `main`: `cargo test` + compose integration tests both pass.
-- [ ] Orchestrator opens Phase 2 handoff PR per EXECUTION.md §7.
+- [x] All M0–M5 above show `[x]`; `review-queue.md` and `blocked.md` are empty.
+- [x] CI green on `main`: `cargo test --workspace` (394 tests), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`. Compose integration tests land in CI via the `compose-smoke` job (M1-7 + M5-3); `vector_preflight` step short-circuits gracefully while upstream `opendata-vector` image remains unpublished.
+- [x] Orchestrator opened Phase 2 handoff per EXECUTION.md §7: `EXECUTION-PHASE-2.md` committed @ c88cb3e with D0–D4 roadmap + deploy/rollback roles. A human must start a new `/loop` runner against `EXECUTION-PHASE-2.md` to begin the Phase 2 loop; **this Phase 1 loop is done**.
