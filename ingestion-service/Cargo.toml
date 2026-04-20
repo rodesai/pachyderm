@@ -34,9 +34,12 @@ subtle = { workspace = true }
 time = { workspace = true }
 async-trait = { workspace = true }
 recall-schema = { path = "../crates/recall-schema" }
-# opendata-ingest is a declared workspace dep but NOT wired into `[dependencies]`
-# here yet — wiring lands in M1-3b as a drop-in `OpendataIngestor` behind
-# the existing `RecallIngestor` trait.
+# M1-3b: `OpendataIngestor` wraps upstream `opendata-ingest::Ingestor`. The
+# `opendata-common` dep supplies `ObjectStoreConfig::Aws` / `AwsObjectStoreConfig`
+# / `SystemClock` needed to construct the upstream config.
+opendata-ingest = { workspace = true }
+opendata-common = { workspace = true }
+prost = { workspace = true }
 
 # NOTE: axum-test 17.x requires axum 0.8; we pin to 16.x to stay compatible
 # with our `axum = "0.7"` workspace dep. Bump both in lockstep in a later

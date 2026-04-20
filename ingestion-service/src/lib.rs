@@ -8,11 +8,13 @@ use tower_http::trace::TraceLayer;
 
 pub mod auth;
 pub mod ingestor;
+pub mod opendata_ingestor;
 pub mod routes;
 pub mod sessions;
 pub mod types;
 
-use crate::ingestor::{MockIngestor, RecallIngestor};
+use crate::ingestor::RecallIngestor;
+use crate::opendata_ingestor::OpendataIngestor;
 use crate::sessions::IngestorState;
 use crate::types::MAX_SESSION_TARBALL_BYTES;
 
@@ -24,24 +26,28 @@ use crate::types::MAX_SESSION_TARBALL_BYTES;
 /// 4 KiB of slack lets the 64-MiB-plus-one test case reach the handler.
 const AXUM_BODY_LIMIT: usize = MAX_SESSION_TARBALL_BYTES + 4 * 1024;
 
-/// Build a router using the shared secret from `RECALL_INGESTION_AUTH_SECRET`
-/// and the default repo slug from `RECALL_INGESTION_REPO_DEFAULT`.
+/// Build a router using the shared secret from `RECALL_INGESTION_AUTH_SECRET`,
+/// the default repo slug from `RECALL_INGESTION_REPO_DEFAULT`, and the
+/// ingest bucket from `RECALL_S3_BUCKET_INGEST`. Wires [`OpendataIngestor`]
+/// as the production `RecallIngestor` impl (backed by MinIO/S3 through
+/// upstream `AmazonS3Builder::from_env()`).
 ///
-/// Phase-1 note: the handler is trait-plumbed on `Arc<dyn RecallIngestor>`;
-/// the binary currently wires a [`MockIngestor`] that records every call but
-/// does not persist. M1-3b will swap in the real `OpendataIngestor`.
-///
-/// Panics if a mandatory env var is unset — the binary entrypoint is
-/// expected to call this only after verifying the process is configured.
-/// Tests use [`router_with_state`] to inject both states explicitly.
+/// Panics if a mandatory env var is unset or the upstream ingestor fails
+/// to construct — the binary entrypoint is expected to call this only
+/// after verifying the process is configured. Tests use [`router_with_state`]
+/// to inject both states explicitly (and typically drive a `MockIngestor`).
 pub fn router() -> Router {
     let secret = std::env::var("RECALL_INGESTION_AUTH_SECRET")
         .expect("RECALL_INGESTION_AUTH_SECRET must be set");
     let repo_default = std::env::var("RECALL_INGESTION_REPO_DEFAULT")
         .expect("RECALL_INGESTION_REPO_DEFAULT must be set");
+    let bucket = std::env::var("RECALL_S3_BUCKET_INGEST")
+        .expect("RECALL_S3_BUCKET_INGEST must be set (e.g. `recall-ingest` in compose)");
 
     let auth = auth::AuthState::new(secret);
-    let ingestor: Arc<dyn RecallIngestor> = Arc::new(MockIngestor::new());
+    let ingestor: Arc<dyn RecallIngestor> = Arc::new(
+        OpendataIngestor::new(&bucket, repo_default.clone()).expect("OpendataIngestor init failed"),
+    );
     router_with_state(IngestorState::new(auth, ingestor, repo_default))
 }
 

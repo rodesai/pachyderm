@@ -16,6 +16,8 @@ async fn main() -> anyhow::Result<()> {
         .context("RECALL_INGESTION_AUTH_SECRET must be set")?;
     std::env::var("RECALL_INGESTION_REPO_DEFAULT")
         .context("RECALL_INGESTION_REPO_DEFAULT must be set (e.g. `rodesai/pachyderm`)")?;
+    let bucket = std::env::var("RECALL_S3_BUCKET_INGEST")
+        .context("RECALL_S3_BUCKET_INGEST must be set (e.g. `recall-ingest` in compose)")?;
 
     let port: u16 = std::env::var("RECALL_INGESTION_PORT")
         .ok()
@@ -24,17 +26,16 @@ async fn main() -> anyhow::Result<()> {
         .context("RECALL_INGESTION_PORT must be a valid u16")?
         .unwrap_or(8080);
 
-    // `router()` currently wires a `MockIngestor`; the real
-    // `OpendataIngestor` lands in M1-3b as a drop-in replacement.
-    tracing::warn!(
-        "ingestion-service: starting with MockIngestor (opendata-ingest wire-up pending M1-3b)"
-    );
-
     let addr = format!("0.0.0.0:{port}");
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, "ingestion-service listening");
+
+    // Bucket name is safe to log; AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+    // are deliberately NOT logged (they flow through
+    // `AmazonS3Builder::from_env()` inside opendata-ingest).
+    tracing::info!(bucket = %bucket, "ingestion-service started with OpendataIngestor");
 
     let app = ingestion_service::router();
     axum::serve(listener, app).await.context("axum::serve")?;
