@@ -1266,7 +1266,12 @@ async fn should_return_session_json_when_session_exists() {
         MockDdbSessionsClient::new()
             .with_session_details(vec![session_detail(TEST_SESSION_ID, repo)]),
     );
-    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+    let server = server_with_all(
+        Arc::new(MockVectorSearchClient::new()),
+        ddb,
+        Arc::new(MockS3ExcerptClient::new()),
+        s3,
+    );
 
     // when
     let response = server
@@ -1295,7 +1300,12 @@ async fn should_stream_session_body_bytes_verbatim() {
         MockDdbSessionsClient::new()
             .with_session_details(vec![session_detail(TEST_SESSION_ID, repo)]),
     );
-    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+    let server = server_with_all(
+        Arc::new(MockVectorSearchClient::new()),
+        ddb,
+        Arc::new(MockS3ExcerptClient::new()),
+        s3,
+    );
 
     // when
     let response = server
@@ -1396,7 +1406,12 @@ async fn should_return_issue_json_when_issue_exists() {
             .with_object(issue.s3_key.clone(), bytes::Bytes::from_static(body_bytes)),
     ) as Arc<dyn S3RawClient>;
     let ddb = Arc::new(MockDdbSessionsClient::new().with_issues(vec![issue]));
-    let server = server_with_all(Arc::new(MockVectorSearchClient::new()), ddb, Arc::new(MockS3ExcerptClient::new()), s3);
+    let server = server_with_all(
+        Arc::new(MockVectorSearchClient::new()),
+        ddb,
+        Arc::new(MockS3ExcerptClient::new()),
+        s3,
+    );
 
     // when
     let response = server

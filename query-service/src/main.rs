@@ -5,7 +5,8 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use query_service::{
-    AppState, AuthState, HttpDdbClient, HttpS3ExcerptClient, HttpS3RawClient, HttpVectorSearchClient,
+    AppState, AuthState, HttpDdbClient, HttpS3ExcerptClient, HttpS3RawClient,
+    HttpVectorSearchClient,
 };
 use recall_embed::MockEmbedder;
 
