@@ -1,0 +1,3 @@
+Reviewer tick-018: drain review-queue.md. Single entry: `recall/cli-query` @ `ff939a8` (M3-6 `recall query` CLI, worker-1).
+
+Gates per EXECUTION.md §5: fmt, clippy -D warnings, `cargo test --workspace` in a temp worktree; remove the worktree; leave main clean. Call out whether the wiremock integration tests decode against `query_service::types` or only the CLI-local wire-compatible copies. Confirm the `--auth-secret` hiding, `--k` bounds (1..=100), SHA regex reuse, `--repo` auto-derive from origin, pretty-print format match, and the 401/5xx error hint behavior. Decide whether the `#[ignore]`d cwd-race test is acceptable here vs. landing a seam now. Update `state/review-queue.md` with the verdict; add a `state/decisions.md` entry only if a durable rule emerges.
