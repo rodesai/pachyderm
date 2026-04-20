@@ -3239,10 +3239,14 @@ name = "query-service"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-test",
  "bytes",
  "hyper 1.9.0",
+ "recall-common",
+ "recall-embed",
+ "reqwest",
  "serde",
  "serde_json",
  "subtle",
@@ -3252,6 +3256,7 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

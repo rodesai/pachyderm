@@ -1,13 +1,32 @@
+use std::sync::Arc;
+
 use axum_test::TestServer;
 use query_service::types::ContextResult;
-use query_service::{router_with_state, AuthState};
-use serde_json::json;
+use query_service::{
+    router_with_state, AppState, AuthState, HttpVectorSearchClient, MockVectorSearchClient,
+    SearchHit, VectorSearchClient,
+};
+use recall_embed::{Embedder, MockEmbedder};
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Build a test server with a mock embedder + mock vector client. Tests
+/// that want to inspect / seed vector results pass in their own client.
+fn server_with(vector_client: Arc<dyn VectorSearchClient>) -> TestServer {
+    let state = AppState::new(
+        AuthState::new("test-secret"),
+        Arc::new(MockEmbedder::default_1024()) as Arc<dyn Embedder>,
+        vector_client,
+    );
+    TestServer::new(router_with_state(state)).expect("build TestServer")
+}
 
 fn server() -> TestServer {
-    // given: a router wired with a known test secret (no process env)
-    let app = router_with_state(AuthState::new("test-secret"));
-    TestServer::new(app).expect("build TestServer")
+    server_with(Arc::new(MockVectorSearchClient::new()))
 }
+
+// ---------------- M3-1 baseline tests (migrated to AppState) ----------------
 
 #[tokio::test]
 async fn should_return_200_on_healthz_without_auth() {
@@ -57,7 +76,7 @@ async fn should_return_401_on_wrong_secret() {
 
 #[tokio::test]
 async fn should_return_200_with_empty_results_on_valid_request_with_auth() {
-    // given
+    // given — no hits seeded on the mock
     let server = server();
 
     // when
@@ -209,4 +228,376 @@ async fn should_respect_snake_case_source_type_on_response() {
     // then
     assert_eq!(encoded["source_type"], "session_summary");
     assert_eq!(decoded.source_type, "session_summary");
+}
+
+// ---------------- M3-2 semantic-branch tests ----------------
+
+fn seeded_hit(doc_id: &str, source_type: &str, score: f32) -> SearchHit {
+    SearchHit {
+        id: format!("{doc_id}:0"),
+        score,
+        attributes: json!({
+            "source_type": source_type,
+            "document_id": doc_id,
+            "commit_sha": "abc1234",
+            "started_at": "2026-04-19T00:00:00Z",
+        }),
+    }
+}
+
+#[tokio::test]
+async fn should_return_empty_results_when_vector_search_returns_no_hits() {
+    // given — mock client with no hits seeded
+    let mock = Arc::new(MockVectorSearchClient::new());
+    let server = server_with(mock);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "nothing to see",
+            "repo": "rodesai/pachyderm",
+            "k": 5
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    response.assert_json(&json!({ "results": [] }));
+}
+
+#[tokio::test]
+async fn should_return_semantic_hits_with_reason_vector_on_valid_request() {
+    // given — three seeded hits of assorted source types
+    let hits = vec![
+        seeded_hit("doc0", "session_summary", 0.91),
+        seeded_hit("doc1", "session_prompt", 0.83),
+        seeded_hit("doc2", "issue", 0.71),
+    ];
+    let mock = Arc::new(MockVectorSearchClient::new().with_hits(hits));
+    let server = server_with(mock);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "how do we chunk logs?",
+            "repo": "rodesai/pachyderm",
+            "k": 3
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    for r in results {
+        assert_eq!(r["reason"], "vector");
+    }
+    assert_eq!(results[0]["source_type"], "session_summary");
+    assert_eq!(results[0]["source_id"], "doc0");
+    assert!((results[0]["score"].as_f64().unwrap() - 0.91).abs() < 1e-4);
+    assert_eq!(results[0]["commits"][0], "abc1234");
+}
+
+#[tokio::test]
+async fn should_overfetch_k_times_3_from_vector_backend() {
+    // given
+    let mock = Arc::new(MockVectorSearchClient::new());
+    let server = server_with(mock.clone());
+
+    // when
+    server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "how do we embed?",
+            "repo": "rodesai/pachyderm",
+            "k": 7
+        }))
+        .await;
+
+    // then
+    let calls = mock.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].k, 21, "k=7 must over-fetch 21 (k*3)");
+}
+
+#[tokio::test]
+async fn should_apply_repo_filter_to_vector_search() {
+    // given
+    let mock = Arc::new(MockVectorSearchClient::new());
+    let server = server_with(mock.clone());
+
+    // when
+    server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "acme/widgets",
+            "k": 4
+        }))
+        .await;
+
+    // then
+    let calls = mock.calls();
+    assert_eq!(calls[0].filter.repo, "acme/widgets");
+}
+
+#[tokio::test]
+async fn should_filter_to_session_summary_prompt_and_issue_source_types() {
+    // given
+    let mock = Arc::new(MockVectorSearchClient::new());
+    let server = server_with(mock.clone());
+
+    // when
+    server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "k": 4
+        }))
+        .await;
+
+    // then — exactly the three PLAN §3.6 source types, no session_log_chunk.
+    let calls = mock.calls();
+    let types = &calls[0].filter.source_types;
+    assert_eq!(types.len(), 3);
+    assert!(types.iter().any(|t| t == "session_summary"));
+    assert!(types.iter().any(|t| t == "session_prompt"));
+    assert!(types.iter().any(|t| t == "issue"));
+    assert!(
+        !types.iter().any(|t| t == "session_log_chunk"),
+        "log chunks must be excluded by the semantic filter"
+    );
+}
+
+#[tokio::test]
+async fn should_exclude_session_log_chunk_from_semantic_results() {
+    // given — the source-type allow-list sent to the backend drives this.
+    // By construction the backend will never see session_log_chunk in the
+    // filter. We verify that via the mock's recorded filter.
+    let mock = Arc::new(MockVectorSearchClient::new());
+    let server = server_with(mock.clone());
+
+    // when
+    server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "what did the logs say",
+            "repo": "rodesai/pachyderm",
+            "k": 10
+        }))
+        .await;
+
+    // then
+    let calls = mock.calls();
+    assert!(
+        !calls[0]
+            .filter
+            .source_types
+            .iter()
+            .any(|t| t == "session_log_chunk"),
+        "filter must exclude session_log_chunk"
+    );
+}
+
+/// Fake embedder that always errors — exercises the 500 path without
+/// requiring a real upstream HTTP call.
+struct ExplodingEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for ExplodingEmbedder {
+    fn dimension(&self) -> usize {
+        1024
+    }
+    async fn embed_batch(
+        &self,
+        _chunks: &[recall_common::Chunk],
+    ) -> Result<Vec<(recall_common::Chunk, Vec<f32>)>, recall_embed::EmbedError> {
+        Err(recall_embed::EmbedError::Request(anyhow::anyhow!(
+            "simulated embedder outage"
+        )))
+    }
+}
+
+#[tokio::test]
+async fn should_return_500_when_embedder_fails() {
+    // given
+    let state = AppState::new(
+        AuthState::new("test-secret"),
+        Arc::new(ExplodingEmbedder) as Arc<dyn Embedder>,
+        Arc::new(MockVectorSearchClient::new()),
+    );
+    let server = TestServer::new(router_with_state(state)).expect("build TestServer");
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "k": 5
+        }))
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "internal_error");
+}
+
+#[tokio::test]
+async fn should_return_500_when_vector_search_fails() {
+    // given
+    let mock = Arc::new(MockVectorSearchClient::new().fail("backend unreachable"));
+    let server = server_with(mock);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "k": 5
+        }))
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "internal_error");
+}
+
+// ---------------- HTTP-level integration: wiremock-backed search ----------------
+//
+// These tests exercise HttpVectorSearchClient directly against a wiremock
+// mock of upstream opendata-vector. They lock in: (a) the POST path, (b)
+// the JSON body shape (vector / k / filter), (c) response parsing. The
+// MockVectorSearchClient tests above exercise the handler wiring; these
+// exercise the wire contract.
+
+#[tokio::test]
+async fn should_issue_post_to_vector_search_path() {
+    // given — a wiremock server matching POST /api/v1/vector/search
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/vector/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "results": []
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = HttpVectorSearchClient::new(mock_server.uri(), reqwest::Client::new());
+
+    // when
+    let out = client
+        .search(
+            &[0.1, 0.2, 0.3],
+            9,
+            query_service::SearchFilter {
+                repo: "rodesai/pachyderm".into(),
+                source_types: vec!["session_summary".into()],
+            },
+        )
+        .await
+        .expect("ok");
+
+    // then
+    assert!(out.is_empty());
+    // wiremock's `.expect(1)` asserts the call count on drop.
+}
+
+#[tokio::test]
+async fn should_parse_search_hits_from_upstream_response() {
+    // given — upstream's success shape per vector/src/server/proto.rs
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/vector/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "success",
+            "results": [
+                {
+                    "score": 0.95,
+                    "vector": {
+                        "id": "doc0:0:abc",
+                        "attributes": {
+                            "source_type": "session_summary",
+                            "document_id": "doc0",
+                            "commit_sha": "abc1234",
+                            "started_at": "2026-04-19T00:00:00Z"
+                        }
+                    }
+                }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let client = HttpVectorSearchClient::new(mock_server.uri(), reqwest::Client::new());
+
+    // when
+    let out = client
+        .search(
+            &[0.1],
+            3,
+            query_service::SearchFilter {
+                repo: "r".into(),
+                source_types: vec!["session_summary".into()],
+            },
+        )
+        .await
+        .expect("ok");
+
+    // then
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, "doc0:0:abc");
+    assert!((out[0].score - 0.95).abs() < 1e-4);
+    assert_eq!(out[0].attributes["document_id"], "doc0");
+}
+
+#[tokio::test]
+async fn should_return_response_error_on_non_2xx_from_upstream() {
+    // given
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/vector/search"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_string(r#"{"status":"error","message":"boom"}"#),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = HttpVectorSearchClient::new(mock_server.uri(), reqwest::Client::new());
+
+    // when
+    let err = client
+        .search(
+            &[0.1],
+            1,
+            query_service::SearchFilter {
+                repo: "r".into(),
+                source_types: vec!["session_summary".into()],
+            },
+        )
+        .await
+        .expect_err("500 must surface");
+
+    // then
+    assert!(matches!(
+        err,
+        query_service::SearchError::Response(msg) if msg.contains("500")
+    ));
 }

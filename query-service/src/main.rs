@@ -1,6 +1,11 @@
+use std::sync::Arc;
+
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+use query_service::{AppState, AuthState, HttpVectorSearchClient};
+use recall_embed::MockEmbedder;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -29,7 +34,16 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, "query-service listening");
 
-    let app = query_service::router_with_state(query_service::AuthState::new(secret));
+    // Phase 1: MockEmbedder only — real providers (Voyage/Claude) wire in
+    // via Secrets Manager during Phase 2 (see PLAN.md §6 / D2). Dimension
+    // 1024 matches voyage-3-large so the upstream vector-DB schema stays
+    // consistent between phases.
+    let embedder = Arc::new(MockEmbedder::default_1024());
+    let vector_client =
+        Arc::new(HttpVectorSearchClient::from_env().context("build vector search client")?);
+    let state = AppState::new(AuthState::new(secret), embedder, vector_client);
+
+    let app = query_service::router_with_state(state);
     axum::serve(listener, app).await.context("axum::serve")?;
     Ok(())
 }

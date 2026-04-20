@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSHS1W1QRYS6RKNPMQRTXY5V",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T08:01:47Z",
+  "commit_shas": [
+    "10d1bd93563108b2876725c3ce1c9eada581cd7d"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/query-semantic-branch",
+  "tags": [
+    "query-service",
+    "vector-search",
+    "m3-2"
+  ],
+  "ingested": false
+}

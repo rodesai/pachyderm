@@ -31,6 +31,10 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 hyper = { workspace = true }
 subtle = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+recall-common = { path = "../crates/recall-common" }
+recall-embed = { path = "../crates/recall-embed" }
 
 # NOTE: axum-test 17.x requires axum 0.8; we pin to 16.x to stay compatible
 # with our `axum = "0.7"` workspace dep. Bump both in lockstep in a later
@@ -38,3 +42,4 @@ subtle = { workspace = true }
 [dev-dependencies]
 axum-test = "16"
 tokio = { workspace = true }
+wiremock = { workspace = true }
