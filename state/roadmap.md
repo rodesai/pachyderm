@@ -24,16 +24,16 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M1-1a CI `compose-smoke` tolerance for unpublished `opendata-vector` image (follow-up from M1-1 review) (owner: worker-2, branch: recall/ci-vector-tolerance, merged 2026-04-19 @ ca033ab)
 - [x] M1-2 Ingestion Service skeleton: axum, `/healthz`, shared-secret auth middleware (§3.4) (owner: worker-3, branch: recall/ingestion-service-skeleton, merged 2026-04-19 @ e50a7ec)
 - [x] M1-3 Ingestion Service `POST /v1/sessions` → `RecallIngestor` trait + MockIngestor wiring (§3.4) **partial** (owner: worker-1, branch: recall/ingestion-sessions-wiring, merged 2026-04-19 @ d0c6aac) — real Ingestor wire-up deferred to M1-3b pending toolchain decision.
-- [R] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait (owner: worker-1, branch: recall/ingestion-opendata-ingestor-2)
+- [x] M1-3b Wire real `opendata_ingest::Ingestor` behind `RecallIngestor` trait (owner: worker-1, branch: recall/ingestion-opendata-ingestor-2, merged 2026-04-20 @ 1dc39d2)
 - [x] M1-4 Consumer skeleton: `Collector::next_batch` loop + BatchSource trait seam (§3.5) (owner: worker-3, branch: recall/consumer-skeleton, merged 2026-04-19 @ dcb5ce8)
-- [R] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) [depends: M1-4, M1-1] (owner: worker-3, branch: recall/consumer-s3-ddb)
-- [ ] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3]
+- [x] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) (owner: worker-3, branch: recall/consumer-s3-ddb, merged 2026-04-20 @ e33c6f8)
+- [>] M1-6 `recall push` subcommand (§3.7) [depends: M1-3, M0-3] (owner: worker-1, branch: recall/cli-push)
 - [ ] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) [depends: M1-5, M1-6]
 
 ## M2 — Embeddings + vector + commit GSI
 - [x] M2-1 `Embedder` trait + `MockEmbedder` (deterministic hash-based) (§3.5) (owner: worker-2, branch: recall/embedder-mock, merged 2026-04-19 @ 539d585, Orchestrator rebased onto recall_common::Chunk)
 - [x] M2-2 Token-aware chunker + recall-common shared types (§3.5) (owner: worker-3, branch: recall/chunker, merged 2026-04-19 @ 9afb72d)
-- [ ] M2-3 Consumer wires embedder + opendata-vector upsert (§3.5) [depends: M2-1, M2-2, M1-5]
+- [>] M2-3 Consumer wires embedder + opendata-vector upsert (§3.5) [depends: M2-1, M2-2, M1-5] (owner: worker-3, branch: recall/consumer-embed-vector)
 - [ ] M2-4 `commit_to_sessions` GSI + per-commit vector fan-out per §3.8 (§3.5) [depends: M1-5]
 - [ ] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5]
 
@@ -49,7 +49,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) (owner: worker-3, branch: recall/issue-poller, merged 2026-04-19 @ 907da1f)
 - [x] M4-1a `GithubClient` `Debug` impl redacts `token` (owner: worker-2, branch: recall/github-client-debug-redact, merged 2026-04-19 @ 01bc1a1)
 - [x] M4-2a `POST /v1/issues` endpoint skeleton in Ingestion Service (stub + request types, 501 until M1-3 lands the `Ingestor::ingest` wiring) (§3.4) (owner: worker-3, branch: recall/ingestion-issues-stub, merged 2026-04-19 @ 4266c50)
-- [ ] M4-2b `POST /v1/issues` full wiring → `Ingestor::ingest` (§3.4) [depends: M4-2a, M1-3]
+- [>] M4-2b `POST /v1/issues` full wiring → `Ingestor::ingest` (§3.4) [depends: M4-2a, M1-3] (owner: worker-2, branch: recall/ingestion-issues-real)
 - [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
 
 ## M5 — Dogfood
