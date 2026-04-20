@@ -266,3 +266,71 @@ it's live. (3) Two ambiguities worker-1 flagged in H0 should become
 before D1 is assigned: (a) deploy-watching mechanism (gh run list vs
 webhook vs poll); (b) `workflow_dispatch`-on-older-SHA semantics
 (re-run against historical tree, or current tree with older image).
+
+## 2026-04-20: Orchestrator watches deploys via `gh run list` + `deploys.md`
+**Context:** `EXECUTION-PHASE-2.md` §3 step 2 says the Orchestrator
+"checks the `deploy.yml` run for that SHA" without pinning a mechanism.
+Three candidates: (a) `gh run list`/`gh run view` polled once per
+/loop tick, (b) a GitHub webhook writing into a local state file,
+(c) a stateful long-running poll loop. H0 flagged this as worth
+resolving before D1 (the task that lands `deploy.yml` itself).
+**Decision:** **Option (a)**. Each Orchestrator tick runs
+`gh run list --workflow=deploy.yml --branch=main --limit=5 --json
+databaseId,headSha,status,conclusion,createdAt` and reconciles the
+output against `state/deploys.md` (the canonical per-attempt log —
+one row per deploy, paired 1:1 with `deploy.yml` runs). The tick is
+short-lived; the poll is cheap; no webhook infrastructure to build.
+For the specific SHA in the in-flight `deploys.md` row, the
+Orchestrator runs `gh run view <databaseId> --log-failed` when
+`conclusion != success` to capture the failure tail for the
+rollback-justification `decisions.md` entry.
+**Consequences:** (1) `gh` CLI must be available wherever the
+Orchestrator tick runs — including any self-hosted/container
+runners introduced later. (2) Deploy state lives in `deploys.md`
+(repo-local, auditable); GitHub is the source of truth and `gh`
+is how we reconcile. (3) A `deploy.yml` run that completes between
+two Orchestrator ticks is reconciled on the next tick — no lost
+deploys, but an up-to-20-minute window before the `deploys.md`
+row closes on a successful run. Acceptable for Phase 2; if the
+cadence becomes a bottleneck, shorten the /loop interval before
+introducing webhooks.
+
+## 2026-04-20: `workflow_dispatch` rollback = image-swap by default; `--full-rollback` for infra regressions
+**Context:** The `PLAN.md` §6 rollback authority clause lets the
+Orchestrator `workflow_dispatch` on `deploy.yml` targeting an older
+SHA. Two plausible semantics: (a) re-run `deploy.yml` against the
+historical tree at that SHA (checkout + rebuild + redeploy), or
+(b) run `deploy.yml` from `main`'s current tree but with an input
+pointing at a previously-built image in ECR so only the Fargate
+task-definition image tag flips. H0 flagged this as worth pinning
+before D1.
+**Decision:** **Option (b) by default, (a) behind `--full-rollback`
+input.** `deploy.yml` accepts `rollback_sha` (required) and
+`rollback_mode` (optional, `image-swap` | `full`, default
+`image-swap`).
+- `image-swap` (default): infra stays at current `main`; only the
+  Fargate task definitions flip to the ECR image tagged with
+  `rollback_sha`. Fast (< 2 min) — appropriate for the common case
+  (Rust code regression in the handler / query logic / consumer
+  pipeline).
+- `full`: git-checkout `rollback_sha`, run `pulumi up --yes` from
+  the historical Pulumi program, then swap images. Slow (5–10 min)
+  — appropriate when the regression is in the infra (IAM, security
+  group, Pulumi resource changes). The Orchestrator escalates to
+  `full` if a first-pass `image-swap` rollback's post-rollback
+  smoke still fails.
+**Consequences:** (1) `deploy.yml` must build + tag ECR images with
+the commit SHA on every deploy so the `image-swap` lookup is
+well-defined. (2) `rollback_mode=full` has a narrower blast radius
+guarantee (the whole historical tree lands) but a longer MTTR.
+Orchestrator tick budgets the first rollback attempt with
+`image-swap`, the second (if the first's smoke fails) with `full`,
+before escalating to human per the two-consecutive-failures clause.
+(3) `state/deploys.md` rows for rollback runs include the mode
+(`<rollback-sha> ok <smoke-url> (image-swap|full)`) so the
+decisions.md cross-link captures which lever pulled. (4) This
+decision is provisional for Phase 2 tick-001 — if the first
+Orchestrator has context making `full` the better default (e.g.,
+infra churn is high in early D-series), they may revise it with a
+new `decisions.md` entry. The image-swap default is chosen for
+MTTR, not correctness — both options recover state correctly.
