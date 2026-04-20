@@ -27,6 +27,16 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 time = { workspace = true }
+# `recall push` (M1-6) tars + gzips a session dir and POSTs it to the
+# Ingestion Service. `reqwest` is the HTTP client (rustls-only, no
+# native-tls), `tar`/`flate2` build the archive in memory, `bytes` gives
+# us the owned buffer type the ingestion service speaks.
+reqwest = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+wiremock = { workspace = true }

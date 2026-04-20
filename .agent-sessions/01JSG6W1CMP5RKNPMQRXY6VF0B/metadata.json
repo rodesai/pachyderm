@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSG6W1CMP5RKNPMQRXY6VF0B",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T07:17:19Z",
+  "commit_shas": [
+    "3bdb0e0c28b9963a012241a5db7c90a2485959e1",
+    "8a2d4ac83a9a67976de7f10f0597b4d5e45f5c13"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/cli-push",
+  "tags": [
+    "worker-1",
+    "m1-6"
+  ],
+  "ingested": false
+}

@@ -30,6 +30,6 @@ time = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
-wiremock = "0.6"
+wiremock = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }

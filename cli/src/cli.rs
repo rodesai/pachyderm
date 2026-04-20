@@ -5,12 +5,14 @@ use clap::{Parser, Subcommand};
 use crate::commands::init::{self, InitArgs};
 use crate::commands::link_commits::{self, LinkCommitsArgs};
 use crate::commands::log::{self, LogArgs};
+use crate::commands::push::{self, PushArgs};
 use crate::commands::summarize::{self, SummarizeArgs};
 
 /// `recall` — CLI for managing agent session artifacts.
 ///
 /// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 added
-/// `log`, M0-5 added `summarize`; M0-6 lands `link-commits`.
+/// `log`, M0-5 added `summarize`, M0-6 added `link-commits`; M1-6 adds
+/// `push`.
 #[derive(Debug, Parser)]
 #[command(
     name = "recall",
@@ -46,6 +48,12 @@ pub enum Command {
         about = "Stamp git commit SHAs into metadata.json"
     )]
     LinkCommits(LinkCommitsArgs),
+
+    /// Tar up a session dir and POST it to the Ingestion Service.
+    /// Phase-1 local-testing shortcut; Phase 2 replaces this with a
+    /// CI-driven push on merge to `main` (see PLAN.md §3.2).
+    #[command(about = "Push a session to the Ingestion Service (local testing)")]
+    Push(PushArgs),
 }
 
 /// Dispatch a parsed CLI invocation to the appropriate subcommand.
@@ -55,5 +63,6 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Log(args) => log::run(args),
         Command::Summarize(args) => summarize::run(args),
         Command::LinkCommits(args) => link_commits::run(args),
+        Command::Push(args) => push::run(args),
     }
 }

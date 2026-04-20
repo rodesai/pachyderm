@@ -985,3 +985,498 @@ fn should_reject_all_on_branch_in_detached_head() {
         "error should mention detached HEAD: stderr={stderr}"
     );
 }
+
+// ────────────────────────── `recall push` (M1-6) ──────────────────────────
+//
+// The Ingestion Service round-trip is exercised via `wiremock` — no real
+// ingestion-service, no MinIO. Each test spins up a mock server, points
+// `recall push` at it via `--endpoint`, and asserts on the captured
+// request shape (headers, body, path).
+
+const PUSH_VALID_SESSION_ID: &str = "01JSG6W1CMP5RKNPMQRXY6VF0B";
+const PUSH_TEST_SECRET: &str = "test-secret";
+
+/// Run the `recall` binary with the given args + a pinned auth secret
+/// environment variable. Using the env var keeps the secret out of argv
+/// (which ends up in `/proc/<pid>/cmdline`) just like a real invocation
+/// would.
+fn run_recall_push(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(recall_bin())
+        .args(args)
+        .env("RECALL_INGESTION_AUTH_SECRET", PUSH_TEST_SECRET)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn recall")
+}
+
+/// Init a git repo and a session dir with the pinned ULID, returning the
+/// session directory path. Done via `recall init --session <ulid>` so
+/// metadata.json is valid against the frozen schema without us having
+/// to hand-roll it.
+fn seed_push_session(cwd: &Path) -> PathBuf {
+    init_git_repo(cwd, Some("https://github.com/rodesai/pachyderm.git"));
+    let out = Command::new(recall_bin())
+        .args(["init", "--session", PUSH_VALID_SESSION_ID])
+        .current_dir(cwd)
+        .output()
+        .expect("spawn recall init");
+    assert!(
+        out.status.success(),
+        "recall init --session failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Spin up a one-shot current-thread Tokio runtime to drive a wiremock
+/// server. Returns the started `MockServer` and the runtime so the
+/// caller can use `rt.block_on(...)` for further setup / assertions.
+fn start_mock_server() -> (tokio::runtime::Runtime, wiremock::MockServer) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let server = rt.block_on(wiremock::MockServer::start());
+    (rt, server)
+}
+
+/// Serialize the JSON accepted-response body the real ingestion service
+/// returns — good enough to drive the CLI's 202 branch.
+fn push_accepted_body(document_id: &str, session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "status": "accepted",
+        "document_id": document_id,
+        "session_id": session_id,
+    })
+}
+
+#[test]
+fn should_push_session_to_ingestion_service_with_202_response() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock ingestion-service returning 202
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    let doc_id = "01JSG6XXXXXXXXXXXXXXXXXXXX";
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_json(push_accepted_body(doc_id, PUSH_VALID_SESSION_ID)),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when: we run `recall push --endpoint <mock>` against the seeded session
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success, stdout echoes back document_id + session_id as JSON
+    // (lets a caller pipe the output to `jq`)
+    assert!(
+        output.status.success(),
+        "recall push failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(doc_id),
+        "stdout should include document_id {doc_id}: {stdout}"
+    );
+    assert!(
+        stdout.contains(PUSH_VALID_SESSION_ID),
+        "stdout should include session_id: {stdout}"
+    );
+}
+
+#[test]
+fn should_fail_on_401_with_helpful_error() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server returning 401 unauthorized
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({ "error": "unauthorized" })),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when: we run push — the mock returns 401 regardless of the bearer
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: non-zero exit, stderr names the 401 status and includes the body
+    assert!(
+        !output.status.success(),
+        "recall push must fail on 401: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("401") || stderr.contains("Unauthorized"),
+        "error should name the 401 status: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("unauthorized"),
+        "error should include the server's body: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_fail_on_413_over_64_mib() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server returning 413 Payload Too
+    // Large (the ingestion service's actual behavior for over-cap bodies;
+    // the server decides, not the client).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(413).set_body_json(serde_json::json!({
+                "error": "invalid_request",
+                "reason": "body size 67108865 exceeds cap of 67108864 bytes",
+            })))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: non-zero exit, stderr names the 413 status and surfaces the
+    // server's human-readable reason
+    assert!(
+        !output.status.success(),
+        "recall push must fail on 413: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("413") || stderr.contains("Payload Too Large"),
+        "error should name the 413 status: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("exceeds cap"),
+        "error should include server body: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_use_custom_endpoint_flag() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock server on a port the default fallback doesn't use.
+    // If `--endpoint` weren't honored the client would hit the hardcoded
+    // localhost:8080 default and fail (connection refused); success pins
+    // the flag-wins behavior.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, custom_server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(push_accepted_body(
+                "01JSG6XXXXXXXXXXXXXXXXXXXX",
+                PUSH_VALID_SESSION_ID,
+            )))
+            .mount(&custom_server)
+            .await;
+    });
+
+    // when: we explicitly point at the custom server via --endpoint
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &custom_server.uri(),
+        ],
+    );
+
+    // then: success (the custom mock returned 202)
+    assert!(
+        output.status.success(),
+        "recall push with custom --endpoint failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn should_respect_timeout_flag() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server that sleeps 2 seconds
+    // before replying
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_delay(std::time::Duration::from_secs(2))
+                    .set_body_json(push_accepted_body(
+                        "01JSG6XXXXXXXXXXXXXXXXXXXX",
+                        PUSH_VALID_SESSION_ID,
+                    )),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when: we pass --timeout-secs 1 (less than the server's 2s delay)
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+            "--timeout-secs",
+            "1",
+        ],
+    );
+
+    // then: non-zero exit with a timeout-ish error. reqwest surfaces the
+    // timeout either in its Display or the wrapping anyhow context.
+    assert!(
+        !output.status.success(),
+        "recall push must fail when server is slower than timeout: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.to_lowercase().contains("timeout")
+            || stderr.to_lowercase().contains("timed out")
+            || stderr.to_lowercase().contains("elapsed")
+            || stderr.to_lowercase().contains("operation was canceled"),
+        "error should surface a timeout: stderr={stderr}"
+    );
+}
+
+#[test]
+fn should_send_auth_bearer_header() {
+    use wiremock::matchers::{header, method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server whose only matcher is the
+    // exact `Authorization: Bearer <TEST_SECRET>` header. Any push that
+    // doesn't send it gets the default wiremock 404 and the test fails
+    // loudly.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .and(header(
+                "authorization",
+                format!("Bearer {PUSH_TEST_SECRET}").as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(202).set_body_json(push_accepted_body(
+                "01JSG6XXXXXXXXXXXXXXXXXXXX",
+                PUSH_VALID_SESSION_ID,
+            )))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success (matcher only fires if Authorization was correct)
+    assert!(
+        output.status.success(),
+        "recall push failed — Authorization header likely wrong: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn should_send_session_id_header() {
+    use wiremock::matchers::{header, method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server whose only matcher requires
+    // the session-id header. Covers the wire contract with `POST
+    // /v1/sessions` — without this the ingestion service returns 400.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .and(header("x-recall-session-id", PUSH_VALID_SESSION_ID))
+            .respond_with(ResponseTemplate::new(202).set_body_json(push_accepted_body(
+                "01JSG6XXXXXXXXXXXXXXXXXXXX",
+                PUSH_VALID_SESSION_ID,
+            )))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success — the matcher only fires if the session id header
+    // was present on the request
+    assert!(
+        output.status.success(),
+        "recall push failed — X-Recall-Session-Id header likely missing: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Captures the first two bytes of every incoming request body into a
+/// process-wide `Mutex` — lets `should_send_gzipped_tarball_with_correct_magic_bytes`
+/// inspect the bytes after the subprocess returns. Declared at module scope
+/// (`clippy::items-after-statements`).
+static FIRST_BYTES: std::sync::OnceLock<std::sync::Mutex<Vec<u8>>> = std::sync::OnceLock::new();
+
+struct MagicCapture;
+impl wiremock::Match for MagicCapture {
+    fn matches(&self, request: &wiremock::Request) -> bool {
+        let body = &request.body;
+        let mut guard = FIRST_BYTES
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+            .expect("lock magic buffer");
+        guard.clear();
+        guard.extend(body.iter().take(2));
+        // Always match so the response fires regardless of body — the
+        // assertion happens after the subprocess returns.
+        true
+    }
+}
+
+#[test]
+fn should_send_gzipped_tarball_with_correct_magic_bytes() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a seeded session + a mock server that captures the first
+    // two body bytes via a match-closure side-effect. We verify those
+    // two bytes are the gzip magic (0x1f 0x8b) — the ingestion service's
+    // `looks_like_tarball` check keys off exactly this.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _session_dir = seed_push_session(tmp.path());
+    let (rt, server) = start_mock_server();
+
+    // Pre-initialize the capture buffer so the test's post-run read
+    // below always sees a concrete Mutex even if no request ever hit
+    // the server (the test asserts 2 captured bytes, so failure mode
+    // is a clear message rather than a panic on an empty OnceLock).
+    FIRST_BYTES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/sessions"))
+            .and(MagicCapture)
+            .respond_with(ResponseTemplate::new(202).set_body_json(push_accepted_body(
+                "01JSG6XXXXXXXXXXXXXXXXXXXX",
+                PUSH_VALID_SESSION_ID,
+            )))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_push(
+        tmp.path(),
+        &[
+            "push",
+            "--session",
+            PUSH_VALID_SESSION_ID,
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success + the captured first two bytes are the gzip magic
+    assert!(
+        output.status.success(),
+        "recall push failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let got = FIRST_BYTES
+        .get()
+        .expect("initialized")
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(
+        got.len(),
+        2,
+        "need 2 bytes to check gzip magic, got {got:?}"
+    );
+    assert_eq!(
+        got,
+        vec![0x1f_u8, 0x8b_u8],
+        "body must start with gzip magic 1f 8b, got {got:?}"
+    );
+}

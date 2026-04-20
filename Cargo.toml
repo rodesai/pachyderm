@@ -65,4 +65,10 @@ prost = "0.13"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1"
 aws-sdk-dynamodb = "1"
+# Tar + gzip used by `recall push` (cli) to build the in-memory session
+# archive posted to the Ingestion Service. Both are pure-Rust and have no
+# system library deps.
+tar = "0.4"
+flate2 = "1"
+wiremock = "0.6"
 
