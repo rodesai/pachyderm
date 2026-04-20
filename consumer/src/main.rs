@@ -1,24 +1,29 @@
 //! Recall Consumer binary entrypoint.
 //!
-//! M1-5 responsibilities:
+//! M2-3 responsibilities:
 //! - Initialize `tracing` from `RUST_LOG`.
 //! - Load [`ConsumerConfig`] from the env; fail loudly on missing vars.
-//! - Build a [`CollectorSource`] (reads from the ingest bucket) and a
-//!   [`Writer`] (writes raw → `MinIO` + row → DDB).
+//! - Build a [`CollectorSource`] (reads from the ingest bucket), a
+//!   [`Writer`] (S3 → chunk/embed → vector upsert → DDB), and wire in
+//!   the default [`MockEmbedder`] (per the M2-1 decision — real embedding
+//!   providers land in Phase 2 / D2), [`HttpVectorClient`], and the
+//!   default [`ChunkerBundle`].
 //! - Install SIGTERM + SIGINT handlers backed by a
 //!   [`CancellationToken`].
-//! - Call [`recall_consumer::run_forever`] with both components wired in.
+//! - Call [`recall_consumer::run_forever`] with every component wired in.
 //!
-//! Misconfigured env or an unreachable MinIO/DDB surfaces as a non-zero
-//! exit with a targeted diagnostic — no silent retry loops.
+//! Misconfigured env or an unreachable `MinIO` / DDB / `opendata-vector`
+//! surfaces as a non-zero exit with a targeted diagnostic — no silent
+//! retry loops.
 
 use std::sync::Arc;
 
 use anyhow::Context;
 use recall_consumer::{
-    run_forever, BatchSource, CollectorSource, CollectorSourceConfig, ConsumerConfig, EntryWriter,
-    Writer,
+    default_bundle, run_forever, BatchSource, CollectorSource, CollectorSourceConfig,
+    ConsumerConfig, EntryWriter, HttpVectorClient, VectorClient, Writer,
 };
+use recall_embed::{Embedder, MockEmbedder};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -38,9 +43,26 @@ async fn main() -> anyhow::Result<()> {
         "recall-consumer: starting"
     );
 
-    // Writer — raw → MinIO + row → DDB.
+    // Embedder — Phase 1 default is MockEmbedder (deterministic, no
+    // network). Real Voyage / Claude embedders wire in during Phase 2/D2
+    // by changing this single construction site.
+    let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder::default_1024());
+
+    // Vector client — reqwest against opendata-vector's `/api/v1/vector/write`
+    // endpoint. Wire contract matches upstream's JsonWriteRequest exactly
+    // (see consumer/src/vector_client.rs for the deep dive).
+    let vector_client: Arc<dyn VectorClient> = Arc::new(
+        HttpVectorClient::from_env()
+            .context("construct HttpVectorClient from env (RECALL_VECTOR_ENDPOINT)")?,
+    );
+
+    // Chunker — default bundle: SingleChunk for summary/prompt/issue,
+    // TokenWindow(1000,100) for session logs.
+    let chunker = Arc::new(default_bundle());
+
+    // Writer — raw → MinIO + chunk/embed → vector upsert → row → DDB.
     let writer: Arc<dyn EntryWriter> = Arc::new(
-        Writer::from_env()
+        Writer::from_env(embedder, vector_client, chunker)
             .await
             .context("construct Writer from env (MinIO + DDB endpoints)")?,
     );

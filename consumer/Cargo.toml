@@ -44,6 +44,18 @@ prost = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
+# M2-3: HTTP client for opendata-vector's `POST /api/v1/vector/write`
+# endpoint. Upstream doesn't publish a Rust client crate — the lib-level
+# `VectorDb` pulls in SlateDB + the full storage stack, which is far too
+# heavy for the consumer. A thin reqwest-over-JSON wrapper matches the
+# wire contract exactly (see `consumer/src/vector_client.rs` for details).
+reqwest = { workspace = true }
+# M2-3: chunker + embedder live in dedicated crates. The consumer pulls
+# them both in via path deps and wires MockEmbedder as the Phase-1 default
+# (per the M2-1 decision; real providers land in Phase 2 / D2).
+recall-chunk = { path = "../crates/recall-chunk" }
+recall-embed = { path = "../crates/recall-embed" }
+recall-common = { path = "../crates/recall-common" }
 recall-schema = { path = "../crates/recall-schema" }
 
 [dev-dependencies]

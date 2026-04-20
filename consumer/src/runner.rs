@@ -184,6 +184,13 @@ async fn process_batch(writer: &(dyn EntryWriter + '_), batch: &Batch) -> Result
             // local; M2-3 will read the discriminator from the
             // per-batch `IngestMetadata` payload.
             source_type: "session".to_string(),
+            // M2-3 default: `SessionLogChunk` picks the TokenWindow
+            // chunking strategy, which is a safe superset — it collapses
+            // to a single chunk for short bodies (summary.md, prompt.md)
+            // while still fanning out for long logs. Once M1-3b lands
+            // per-entry IngestMetadata with a source discriminator, the
+            // runner will derive this from the wire payload instead.
+            chunk_source: recall_common::ChunkSource::SessionLogChunk,
         };
         writer
             .process_entry(&entry)

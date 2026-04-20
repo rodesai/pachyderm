@@ -1,0 +1,14 @@
+{
+  "session_id": "01JSG8W3EMV7TKNPMQRXY8XHG2",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T23:45:00Z",
+  "finished_at": "2026-04-19T23:59:00Z",
+  "commit_shas": ["7228f53"],
+  "parent_session_id": null,
+  "repo": "responsive-dev/pachyderm",
+  "branch": "recall/consumer-embed-vector",
+  "tags": ["worker-3", "phase-1", "m2-3", "consumer", "embed", "vector-upsert"],
+  "ingested": false
+}

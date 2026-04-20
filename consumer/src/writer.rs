@@ -1,17 +1,35 @@
-//! Writer — S3 `put_object` + `DynamoDB` `put_item` for one processed [`Entry`].
+//! Writer — S3 `put_object` + chunk+embed + vector upsert + DDB `put_item`
+//! for one processed [`Entry`].
 //!
-//! M1-5 scope: linear S3 → DDB → return. No exactly-once (M2-5 lands the
-//! `last_ingest_sequence` + restart path); no embedding or vector upsert
-//! (M2-3). Transient failures propagate to the runner, which treats them
-//! as fatal — the batch isn't acked so a retry re-reads the same entry.
+//! M2-3 scope: adds steps 2 and 3 of `PLAN.md` §3.5's pseudocode on top of the
+//! M1-5 slice. The per-entry order is:
 //!
-//! ## Trait seam
+//! - **S3 `put_object`** — raw document → `recall-raw` bucket (immutable,
+//!   content-addressed). Unchanged from M1-5.
+//! - **Chunk + embed** — split the document body (token-windowed for logs,
+//!   single-chunk for everything else per `recall_chunk::for_source`)
+//!   and embed each chunk via the injected [`Embedder`].
+//! - **Vector upsert** — fan out one vector per `(chunk, commit_sha)` pair
+//!   per `PLAN.md` §3.8 option (b); falls back to one per chunk (with
+//!   `commit_sha = None`) when the session has no `commit_shas`. Posts to
+//!   `opendata-vector` through the injected [`VectorClient`](crate::vector_client::VectorClient).
+//! - **DDB `put_item`** — same minimal session row as M1-5 (`session_id`,
+//!   `repo`, `s3_prefix`, `commit_shas`, `started_at`, `finished_at`, `tags`).
+//!   The per-document `vector_ids` list is deferred to M2-5 alongside
+//!   `last_ingest_sequence`.
 //!
-//! [`EntryWriter`] exists so the runner's `process_batch` can be exercised
-//! against [`MockWriter`] in tests (records writes, supports injected
-//! errors) without spinning up `MinIO` + DynamoDB-Local. The production impl
-//! is the concrete [`Writer`] struct below — same "one real impl, one
-//! test impl" pattern as `RecallIngestor` in `ingestion-service`.
+//! Any failure in steps 1–4 aborts the entry without an ack, so a retry
+//! re-reads the same entry. This keeps the leaky-orphan tradeoff from M1-5
+//! (S3 object / vectors may exist without the DDB row) — M2-5 lands
+//! exactly-once restart and makes the slice safely re-playable.
+//!
+//! ## Trait seams
+//!
+//! [`EntryWriter`] is the top-level seam exercised by the runner.
+//! [`VectorClient`](crate::vector_client::VectorClient) is the vector-DB
+//! seam used by the production [`Writer`]. Both have real + mock impls so
+//! `process_entry` can be driven end-to-end under `cargo test` without
+//! `MinIO` / DDB-Local / `opendata-vector`.
 
 #![allow(clippy::module_name_repetitions)]
 
@@ -24,7 +42,13 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use thiserror::Error;
 
+use recall_chunk::ChunkingError;
+use recall_common::{Chunk, ChunkSource};
+use recall_embed::{EmbedError, Embedder};
 use recall_schema::SessionMetadata;
+
+use crate::chunking::ChunkerBundle;
+use crate::vector_client::{Vector, VectorClient, VectorError};
 
 /// Errors the writer can surface.
 #[derive(Debug, Error)]
@@ -35,6 +59,16 @@ pub enum WriteError {
         #[source]
         source: anyhow::Error,
     },
+    #[error("chunking failed (source={source_type}): {cause}")]
+    Chunk {
+        source_type: String,
+        #[source]
+        cause: ChunkingError,
+    },
+    #[error("embedding failed: {0}")]
+    Embed(#[source] EmbedError),
+    #[error("vector upsert failed: {0}")]
+    Vector(#[source] VectorError),
     #[error("dynamodb put_item failed (table={table}, session_id={session_id}): {source}")]
     Ddb {
         table: String,
@@ -46,9 +80,10 @@ pub enum WriteError {
 
 /// A single per-entry processed payload.
 ///
-/// Mirrors the task brief: `{session_metadata, raw_bytes, document_id}`.
-/// `session_metadata` is the already-validated recall-schema struct —
-/// validation happened at ingest time, we trust it here.
+/// Mirrors the task brief: `{session_metadata, raw_bytes, document_id,
+/// source_type, chunk_source}`. `session_metadata` is the already-validated
+/// recall-schema struct — validation happened at ingest time, we trust it
+/// here.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub session_metadata: SessionMetadata,
@@ -58,10 +93,17 @@ pub struct Entry {
     /// `session` vs `issue`). Used as the leading path segment in the
     /// S3 key. Defaulted to `"session"` by the runner for M1-5.
     pub source_type: String,
+    /// Which chunking strategy the writer should select for this entry.
+    /// Defaults to [`ChunkSource::SessionLogChunk`] in the runner — the
+    /// token-windowed strategy is a safe superset (it collapses to a
+    /// single chunk for short content), so that default works for
+    /// undiscriminated M2-3 entries. Once M1-3b lands per-entry metadata,
+    /// the runner will derive this from the `IngestMetadata` discriminator.
+    pub chunk_source: ChunkSource,
 }
 
 impl Entry {
-    /// Build the canonical S3 key per PLAN §3.5:
+    /// Build the canonical S3 key per `PLAN.md` §3.5:
     /// `{type}/{repo}/{source_id}/{document_id}.json`.
     ///
     /// `source_id` is `session_metadata.session_id` for sessions. We use
@@ -97,14 +139,38 @@ pub trait EntryWriter: Send + Sync {
     async fn process_entry(&self, entry: &Entry) -> Result<(), WriteError>;
 }
 
-/// Production writer — talks to `MinIO` (via the S3 SDK) and `DynamoDB`
-/// Local. Endpoint URLs are injected via [`Writer::from_env`].
-#[derive(Clone, Debug)]
+/// Production writer — talks to `MinIO` (via the S3 SDK) + `DynamoDB` Local
+/// + `opendata-vector` + an embedder.
+///
+/// Endpoint URLs and the embedder / vector-client / chunker dependencies
+/// are injected via [`Writer::new`] (or [`Writer::from_env`] for the
+/// binary entrypoint).
+#[derive(Clone)]
 pub struct Writer {
     s3: aws_sdk_s3::Client,
     s3_raw_bucket: String,
     ddb: aws_sdk_dynamodb::Client,
     ddb_sessions_table: String,
+    embedder: Arc<dyn Embedder>,
+    vector_client: Arc<dyn VectorClient>,
+    chunker: Arc<ChunkerBundle>,
+}
+
+// The SDK clients have their own Debug impls but they print every config
+// knob including SigV4 signer state — too noisy for traces. The manual impl
+// intentionally elides `s3` and `ddb`; the trait objects have no useful
+// Debug anyway.
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("s3_raw_bucket", &self.s3_raw_bucket)
+            .field("ddb_sessions_table", &self.ddb_sessions_table)
+            .field("embedder", &"<dyn Embedder>")
+            .field("vector_client", &"<dyn VectorClient>")
+            .field("chunker", &"ChunkerBundle")
+            .finish()
+    }
 }
 
 impl Writer {
@@ -120,11 +186,19 @@ impl Writer {
     /// - `AWS_REGION` — optional; defaults to `us-east-1` which `MinIO` and
     ///   DynamoDB-Local both accept as the region of last resort.
     ///
+    /// The embedder, vector-client, and chunker are passed in by the
+    /// caller — the binary entrypoint constructs them alongside the
+    /// writer so the single `main` sees all dependencies at a glance.
+    ///
     /// # Errors
     /// Returns an error if a required env var is missing or the SDK config
     /// fails to build. Does NOT attempt network I/O here — misconfigured
     /// endpoints surface on the first `process_entry` call.
-    pub async fn from_env() -> anyhow::Result<Self> {
+    pub async fn from_env(
+        embedder: Arc<dyn Embedder>,
+        vector_client: Arc<dyn VectorClient>,
+        chunker: Arc<ChunkerBundle>,
+    ) -> anyhow::Result<Self> {
         let s3_endpoint = std::env::var("RECALL_S3_ENDPOINT").map_err(|_| {
             anyhow::anyhow!("RECALL_S3_ENDPOINT must be set (e.g. http://minio:9000)")
         })?;
@@ -168,25 +242,94 @@ impl Writer {
             s3_raw_bucket,
             ddb,
             ddb_sessions_table,
+            embedder,
+            vector_client,
+            chunker,
         })
     }
 
-    /// Construct a [`Writer`] from pre-built SDK clients. Exposed for
-    /// composition from callers that already have configured clients (not
-    /// used by tests — those drive [`MockWriter`] instead).
+    /// Construct a [`Writer`] from pre-built SDK clients plus the embedder /
+    /// vector-client / chunker dependencies. Exposed for composition from
+    /// callers that already have configured clients (not used by tests —
+    /// those drive [`MockWriter`] instead).
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         s3: aws_sdk_s3::Client,
         s3_raw_bucket: impl Into<String>,
         ddb: aws_sdk_dynamodb::Client,
         ddb_sessions_table: impl Into<String>,
+        embedder: Arc<dyn Embedder>,
+        vector_client: Arc<dyn VectorClient>,
+        chunker: Arc<ChunkerBundle>,
     ) -> Self {
         Self {
             s3,
             s3_raw_bucket: s3_raw_bucket.into(),
             ddb,
             ddb_sessions_table: ddb_sessions_table.into(),
+            embedder,
+            vector_client,
+            chunker,
         }
+    }
+}
+
+/// Build the fan-out list of [`Vector`]s for one document + `commit_shas`
+/// combination.
+///
+/// Per `PLAN.md` §3.8 option (b): one vector per `(chunk, commit_sha)` pair.
+/// If `commit_shas` is empty, falls back to one vector per chunk with
+/// `commit_sha = None` and id `{doc_id}:{chunk_index}`. This keeps the
+/// "every chunk is represented in the vector DB at least once" invariant
+/// even for sessions that haven't been linked to commits yet.
+pub(crate) fn fan_out_vectors(
+    embeddings: &[(Chunk, Vec<f32>)],
+    document_id: &str,
+    commit_shas: &[String],
+) -> Vec<Vector> {
+    if embeddings.is_empty() {
+        return Vec::new();
+    }
+    if commit_shas.is_empty() {
+        return embeddings
+            .iter()
+            .map(|(chunk, embedding)| Vector {
+                id: format!("{}:{}", document_id, chunk.index),
+                source_type: source_type_tag(chunk.source).to_string(),
+                document_id: document_id.to_string(),
+                commit_sha: None,
+                embedding: embedding.clone(),
+            })
+            .collect();
+    }
+
+    // N chunks × M commits = N*M vectors. The outer loop is chunk-major
+    // so all vectors for a given chunk sit contiguously in the batch;
+    // this keeps the MockVectorClient recording easy to assert on.
+    let mut out = Vec::with_capacity(embeddings.len() * commit_shas.len());
+    for (chunk, embedding) in embeddings {
+        for sha in commit_shas {
+            out.push(Vector {
+                id: format!("{}:{}:{}", document_id, chunk.index, sha),
+                source_type: source_type_tag(chunk.source).to_string(),
+                document_id: document_id.to_string(),
+                commit_sha: Some(sha.clone()),
+                embedding: embedding.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// `snake_case` serialization tag for a [`ChunkSource`]. Matches `PLAN.md`
+/// §3.5's `source_type` vector-attribute values.
+fn source_type_tag(source: ChunkSource) -> &'static str {
+    match source {
+        ChunkSource::SessionSummary => "session_summary",
+        ChunkSource::SessionPrompt => "session_prompt",
+        ChunkSource::SessionLogChunk => "session_log_chunk",
+        ChunkSource::Issue => "issue",
     }
 }
 
@@ -194,10 +337,11 @@ impl Writer {
 impl EntryWriter for Writer {
     async fn process_entry(&self, entry: &Entry) -> Result<(), WriteError> {
         let key = entry.s3_key();
+        let sm = &entry.session_metadata;
 
-        // Step 1 — S3 put_object. Must precede DDB so the canonical
-        // pointer (DDB) never references a missing object. PLAN §3.5
-        // notes this ordering constraint.
+        // Step 1 — S3 put_object. Must precede everything else so the
+        // canonical pointer (DDB) never references a missing object.
+        // PLAN §3.5 notes this ordering constraint.
         self.s3
             .put_object()
             .bucket(&self.s3_raw_bucket)
@@ -210,9 +354,49 @@ impl EntryWriter for Writer {
                 source: anyhow::Error::from(e),
             })?;
 
-        // Step 2 — DDB put_item. Minimal row per task brief:
+        // Step 2 — chunk + embed. The chunker's strategy is picked by
+        // ChunkSource: log → TokenWindow, everything else → SingleChunk.
+        // We tolerate empty bodies by short-circuiting chunking+vector
+        // steps entirely (e.g. placeholder documents during dev) — but
+        // PLAN is clear that non-session content is the norm here, so we
+        // surface ChunkingError::EmptyContent rather than silently
+        // dropping downstream work.
+        let body_str = std::str::from_utf8(&entry.raw_bytes).map_err(|e| WriteError::Chunk {
+            source_type: source_type_tag(entry.chunk_source).to_string(),
+            cause: ChunkingError::TokenizerFailed(anyhow::anyhow!(
+                "document body is not valid UTF-8: {e}"
+            )),
+        })?;
+
+        let chunks = recall_chunk::chunk_document(
+            body_str,
+            entry.chunk_source,
+            self.chunker.strategy_for(entry.chunk_source),
+        )
+        .map_err(|cause| WriteError::Chunk {
+            source_type: source_type_tag(entry.chunk_source).to_string(),
+            cause,
+        })?;
+
+        let embeddings = self
+            .embedder
+            .embed_batch(&chunks)
+            .await
+            .map_err(WriteError::Embed)?;
+
+        // Step 3 — fan out per PLAN §3.8 option (b) and upsert. Empty
+        // commit_shas → one vector per chunk with commit_sha=None;
+        // non-empty → one vector per (chunk, commit_sha) pair.
+        let vectors = fan_out_vectors(&embeddings, &entry.document_id, &sm.commit_shas);
+        if !vectors.is_empty() {
+            self.vector_client
+                .upsert(&vectors)
+                .await
+                .map_err(WriteError::Vector)?;
+        }
+
+        // Step 4 — DDB put_item. Minimal row per M1-5 spec:
         // session_id, repo, s3_prefix, commit_shas, started_at, finished_at, tags.
-        let sm = &entry.session_metadata;
         let mut item = std::collections::HashMap::new();
         item.insert(
             "session_id".to_string(),
@@ -275,9 +459,46 @@ impl EntryWriter for Writer {
 /// In-memory writer for tests. Records every `process_entry` call it sees
 /// and supports returning configured errors to exercise the runner's
 /// failure paths.
-#[derive(Clone, Debug, Default)]
+///
+/// Optionally routes through a real [`Embedder`] + [`VectorClient`] +
+/// chunker so tests can assert on the fan-out + chunk shape produced for
+/// a given entry — wire these via [`MockWriter::with_pipeline`] when the
+/// test needs to inspect the vector-client output.
+#[derive(Clone, Default)]
 pub struct MockWriter {
     inner: Arc<Mutex<MockInner>>,
+    pipeline: Option<Arc<MockPipeline>>,
+}
+
+// Debug skips `inner` (behind Mutex; locking in a fmt impl would deadlock
+// on poisoning and isn't worth it for test output).
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for MockWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockWriter")
+            .field("has_pipeline", &self.pipeline.is_some())
+            .finish()
+    }
+}
+
+/// Optional chunker + embedder + vector-client triple the [`MockWriter`]
+/// drives through in the exact order the real [`Writer`] does. Tests that
+/// care about embedding / vector-upsert behaviour inject this bundle;
+/// tests that only exercise ack/ordering invariants skip it.
+pub struct MockPipeline {
+    pub chunker: Arc<ChunkerBundle>,
+    pub embedder: Arc<dyn Embedder>,
+    pub vector_client: Arc<dyn VectorClient>,
+}
+
+impl std::fmt::Debug for MockPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockPipeline")
+            .field("chunker", &"ChunkerBundle")
+            .field("embedder", &"<dyn Embedder>")
+            .field("vector_client", &"<dyn VectorClient>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -288,23 +509,52 @@ struct MockInner {
     s3_fail: Option<String>,
     /// When `Some`, the DDB step returns an error with this `session_id`.
     ddb_fail: Option<String>,
+    /// When `Some`, the embed step returns an error.
+    embed_fail: Option<String>,
+    /// When `Some`, the vector-upsert step returns an error.
+    vector_fail: Option<String>,
 }
 
-/// Recorded invocation of `MockWriter::process_entry`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Recorded invocation of `MockWriter::process_entry`. The `did_*` flags
+/// record how far the entry progressed along the S3 → embed → vector → DDB
+/// chain; tests use them to assert ordering and failure containment.
+///
+/// Four bools is the right shape here: each flag names a distinct pipeline
+/// step and tests assert on them as a tuple. A state-machine enum would
+/// obscure the per-step assertions (`assert!(call.did_embed)`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MockCall {
     pub s3_key: String,
     pub session_id: String,
     pub document_id: String,
     pub raw_bytes: Bytes,
     pub did_s3: bool,
+    pub did_embed: bool,
+    pub did_vector: bool,
     pub did_ddb: bool,
+    /// Chunks produced for this entry (populated only when a pipeline is
+    /// wired; empty on bare mocks). Captured from the chunker's output
+    /// so tests can assert on chunk count + source tagging.
+    pub chunks: Vec<Chunk>,
+    /// Vectors passed to `VectorClient::upsert` for this entry (populated
+    /// only when a pipeline is wired).
+    pub vectors: Vec<Vector>,
 }
 
 impl MockWriter {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wire a real chunker + embedder + vector-client through the mock.
+    /// When set, `process_entry` drives them in the same order the real
+    /// [`Writer`] does so tests can inspect chunks + fan-out vectors.
+    #[must_use]
+    pub fn with_pipeline(mut self, pipeline: MockPipeline) -> Self {
+        self.pipeline = Some(Arc::new(pipeline));
+        self
     }
 
     /// Configure the mock so the S3 step fails with the given key on every
@@ -319,6 +569,20 @@ impl MockWriter {
     #[must_use]
     pub fn fail_ddb(self, session_id: impl Into<String>) -> Self {
         self.inner.lock().expect("mock lock").ddb_fail = Some(session_id.into());
+        self
+    }
+
+    /// Configure the mock so the embed step fails.
+    #[must_use]
+    pub fn fail_embed(self, msg: impl Into<String>) -> Self {
+        self.inner.lock().expect("mock lock").embed_fail = Some(msg.into());
+        self
+    }
+
+    /// Configure the mock so the vector-upsert step fails.
+    #[must_use]
+    pub fn fail_vector(self, msg: impl Into<String>) -> Self {
+        self.inner.lock().expect("mock lock").vector_fail = Some(msg.into());
         self
     }
 
@@ -337,14 +601,18 @@ impl EntryWriter for MockWriter {
         let document_id = entry.document_id.clone();
 
         // We build the call record as we go so tests can assert ordering
-        // (S3-first) from the partial state recorded on failure.
+        // from the partial state recorded on failure.
         let mut call = MockCall {
             s3_key: s3_key.clone(),
             session_id: session_id.clone(),
             document_id,
             raw_bytes: entry.raw_bytes.clone(),
             did_s3: false,
+            did_embed: false,
+            did_vector: false,
             did_ddb: false,
+            chunks: Vec::new(),
+            vectors: Vec::new(),
         };
 
         // Step 1 — S3.
@@ -365,7 +633,144 @@ impl EntryWriter for MockWriter {
         }
         call.did_s3 = true;
 
-        // Step 2 — DDB.
+        // Steps 2 + 3 — chunk + embed + vector upsert. Only exercised when
+        // a pipeline is wired; otherwise the mock preserves the M1-5
+        // behaviour (skip straight to DDB).
+        if let Some(pipeline) = self.pipeline.clone() {
+            // Check pre-failure flag BEFORE calling the real pipeline so
+            // tests can exercise the "embed fails" branch without needing
+            // to inject a custom Embedder.
+            {
+                let inner = self.inner.lock().expect("mock lock");
+                if inner.embed_fail.is_some() {
+                    drop(inner);
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Embed(EmbedError::Request(anyhow::anyhow!(
+                        "mock embed failure"
+                    ))));
+                }
+            }
+
+            let body_str = match std::str::from_utf8(&entry.raw_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Chunk {
+                        source_type: source_type_tag(entry.chunk_source).to_string(),
+                        cause: ChunkingError::TokenizerFailed(anyhow::anyhow!(
+                            "non-utf8 body: {e}"
+                        )),
+                    });
+                }
+            };
+            let chunks = match recall_chunk::chunk_document(
+                body_str,
+                entry.chunk_source,
+                pipeline.chunker.strategy_for(entry.chunk_source),
+            ) {
+                Ok(c) => c,
+                Err(cause) => {
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Chunk {
+                        source_type: source_type_tag(entry.chunk_source).to_string(),
+                        cause,
+                    });
+                }
+            };
+            let embeddings = match pipeline.embedder.embed_batch(&chunks).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Embed(e));
+                }
+            };
+            call.chunks = chunks;
+            call.did_embed = true;
+
+            // Vector fan-out pre-failure check.
+            {
+                let inner = self.inner.lock().expect("mock lock");
+                if inner.vector_fail.is_some() {
+                    drop(inner);
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Vector(VectorError::Upsert {
+                        endpoint: "mock".to_string(),
+                        count: 0,
+                        source: anyhow::anyhow!("mock vector failure"),
+                    }));
+                }
+            }
+
+            let vectors = fan_out_vectors(
+                &embeddings,
+                &entry.document_id,
+                &entry.session_metadata.commit_shas,
+            );
+            if !vectors.is_empty() {
+                if let Err(e) = pipeline.vector_client.upsert(&vectors).await {
+                    call.vectors = vectors;
+                    self.inner
+                        .lock()
+                        .expect("mock lock")
+                        .calls
+                        .push(call.clone());
+                    return Err(WriteError::Vector(e));
+                }
+            }
+            call.vectors = vectors;
+            call.did_vector = true;
+        } else {
+            // No pipeline: the mock still honours fail_embed/fail_vector
+            // flags (tests without a real pipeline can still exercise
+            // "ack withheld on embed/vector failure" invariants).
+            let inner = self.inner.lock().expect("mock lock");
+            if let Some(msg) = inner.embed_fail.clone() {
+                drop(inner);
+                self.inner
+                    .lock()
+                    .expect("mock lock")
+                    .calls
+                    .push(call.clone());
+                return Err(WriteError::Embed(EmbedError::Request(anyhow::anyhow!(
+                    "{msg}"
+                ))));
+            }
+            if let Some(msg) = inner.vector_fail.clone() {
+                drop(inner);
+                self.inner
+                    .lock()
+                    .expect("mock lock")
+                    .calls
+                    .push(call.clone());
+                return Err(WriteError::Vector(VectorError::Upsert {
+                    endpoint: "mock".to_string(),
+                    count: 0,
+                    source: anyhow::anyhow!("{msg}"),
+                }));
+            }
+        }
+
+        // Step 4 — DDB.
         {
             let inner = self.inner.lock().expect("mock lock");
             if inner.ddb_fail.is_some() {
@@ -389,9 +794,17 @@ impl EntryWriter for MockWriter {
     }
 }
 
+// Convenience re-export for downstream callers that import the writer
+// module directly (binary entrypoint imports via `recall_consumer::` so
+// this is strictly a nicety, not a necessity).
+pub use crate::chunking::default_bundle;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use recall_embed::MockEmbedder;
+
+    use crate::vector_client::MockVectorClient;
 
     fn meta(session_id: &str, commits: &[&str]) -> SessionMetadata {
         SessionMetadata {
@@ -416,7 +829,19 @@ mod tests {
             document_id: document_id.into(),
             raw_bytes: Bytes::copy_from_slice(raw),
             source_type: "session".into(),
+            chunk_source: ChunkSource::SessionLogChunk,
         }
+    }
+
+    fn pipeline(commits: usize) -> (MockPipeline, Arc<MockVectorClient>) {
+        let _ = commits; // pipeline shape is source-independent
+        let vc = Arc::new(MockVectorClient::new());
+        let pip = MockPipeline {
+            chunker: Arc::new(default_bundle()),
+            embedder: Arc::new(MockEmbedder::default_1024()),
+            vector_client: vc.clone(),
+        };
+        (pip, vc)
     }
 
     #[test]
@@ -491,5 +916,217 @@ mod tests {
             "s3 must run first even if ddb is set to fail"
         );
         assert!(!calls[0].did_ddb);
+    }
+
+    #[tokio::test]
+    async fn should_chunk_and_embed_log_entries_with_token_window() {
+        // given — a long-enough log body that TokenWindow emits multiple
+        // chunks (>1000 tokens of unique synthetic words).
+        use std::fmt::Write as _;
+        let body: String = (0..1500u32).fold(String::new(), |mut acc, i| {
+            write!(&mut acc, "w{i} ").expect("writing to String is infallible");
+            acc
+        });
+        let (pip, _vc) = pipeline(2);
+        let mock = MockWriter::new().with_pipeline(pip);
+        let mut e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc_log", body.as_bytes());
+        e.chunk_source = ChunkSource::SessionLogChunk;
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].chunks.len() >= 2,
+            "token-window on 1500 tokens must produce multiple chunks, got {}",
+            calls[0].chunks.len()
+        );
+        for (i, c) in calls[0].chunks.iter().enumerate() {
+            assert_eq!(c.index, i);
+            assert_eq!(c.source, ChunkSource::SessionLogChunk);
+        }
+        assert!(calls[0].did_embed);
+    }
+
+    #[tokio::test]
+    async fn should_single_chunk_session_summary_source() {
+        // given
+        let (pip, _vc) = pipeline(1);
+        let mock = MockWriter::new().with_pipeline(pip);
+        let mut e = entry(
+            "01JSCF3W3RCXMSRKNPMQR4T5VF",
+            "doc_summary",
+            b"a short summary body that fits in one chunk",
+        );
+        e.chunk_source = ChunkSource::SessionSummary;
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls[0].chunks.len(), 1);
+        assert_eq!(calls[0].chunks[0].source, ChunkSource::SessionSummary);
+    }
+
+    #[tokio::test]
+    async fn should_fan_out_vectors_per_commit_sha() {
+        // given — a summary (single chunk) with 2 commit_shas. Per PLAN
+        // §3.8 option (b) this must produce 1 * 2 = 2 vectors. A log body
+        // that produced N chunks with 2 commits would yield 2N.
+        let (pip, vc) = pipeline(2);
+        let mock = MockWriter::new().with_pipeline(pip);
+        let mut e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"summary body");
+        e.chunk_source = ChunkSource::SessionSummary;
+        // entry() already sets commit_shas to 2 entries ["abc1234", "def5678"].
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let all = vc.all_vectors();
+        assert_eq!(all.len(), 2, "1 chunk * 2 commits = 2 vectors");
+        assert_eq!(all[0].id, "doc0:0:abc1234");
+        assert_eq!(all[1].id, "doc0:0:def5678");
+        assert_eq!(all[0].commit_sha.as_deref(), Some("abc1234"));
+        assert_eq!(all[1].commit_sha.as_deref(), Some("def5678"));
+        assert_eq!(all[0].source_type, "session_summary");
+    }
+
+    #[tokio::test]
+    async fn should_emit_single_vector_with_none_commit_when_shas_empty() {
+        // given — a session with NO commit_shas. PLAN §3.8 (b) fallback:
+        // one vector per chunk, commit_sha=None, id `{doc_id}:{chunk_index}`.
+        let (pip, vc) = pipeline(0);
+        let mock = MockWriter::new().with_pipeline(pip);
+        let sm = meta("01JSCF3W3RCXMSRKNPMQR4T5VF", &[]);
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"summary body"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let all = vc.all_vectors();
+        assert_eq!(all.len(), 1, "1 chunk * 0 commits → 1 vector with None");
+        assert_eq!(all[0].id, "doc0:0");
+        assert!(all[0].commit_sha.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_not_ack_when_vector_upsert_fails() {
+        // given — a pipeline where the vector client returns an error.
+        // The MockWriter must surface WriteError::Vector so the runner
+        // propagates it as RunError::Write and withholds the ack.
+        let vc = Arc::new(MockVectorClient::new().fail("boom"));
+        let pip = MockPipeline {
+            chunker: Arc::new(default_bundle()),
+            embedder: Arc::new(MockEmbedder::default_1024()),
+            vector_client: vc.clone(),
+        };
+        let mock = MockWriter::new().with_pipeline(pip);
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"summary");
+
+        // when
+        let err = mock.process_entry(&e).await.expect_err("vector fails");
+
+        // then
+        assert!(matches!(err, WriteError::Vector(_)), "got {err:?}");
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].did_s3);
+        assert!(calls[0].did_embed);
+        assert!(!calls[0].did_vector);
+        assert!(!calls[0].did_ddb, "ddb must NOT run if vector upsert fails");
+    }
+
+    #[tokio::test]
+    async fn should_write_in_order_s3_embed_vector_ddb() {
+        // given — configure the vector step to fail. On failure the
+        // recorded call's did_* flags snapshot progress: S3 + embed ran,
+        // vector + DDB did NOT. That pins the ordering invariant.
+        let vc = Arc::new(MockVectorClient::new().fail("ordering probe"));
+        let pip = MockPipeline {
+            chunker: Arc::new(default_bundle()),
+            embedder: Arc::new(MockEmbedder::default_1024()),
+            vector_client: vc,
+        };
+        let mock = MockWriter::new().with_pipeline(pip);
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
+
+        // when
+        let _err = mock.process_entry(&e).await.expect_err("vector fails");
+
+        // then
+        let call = &mock.calls()[0];
+        assert!(call.did_s3);
+        assert!(call.did_embed);
+        assert!(!call.did_vector, "vector was configured to fail");
+        assert!(!call.did_ddb, "ddb must be gated on vector success");
+    }
+
+    #[tokio::test]
+    async fn should_preserve_existing_s3_then_ddb_ordering_without_regression() {
+        // given — no pipeline wired; the mock drops straight to DDB. The
+        // DDB-fails path proves S3 runs before DDB (the M1-5 invariant).
+        let mock = MockWriter::new().fail_ddb("01JSCF3W3RCXMSRKNPMQR4T5VF");
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"payload");
+
+        // when
+        let err = mock.process_entry(&e).await.expect_err("ddb fails");
+
+        // then
+        assert!(matches!(err, WriteError::Ddb { .. }));
+        let call = &mock.calls()[0];
+        assert!(call.did_s3, "S3 must run first");
+        assert!(!call.did_embed, "no pipeline: embed step is skipped");
+        assert!(!call.did_vector);
+        assert!(!call.did_ddb);
+    }
+
+    #[test]
+    fn should_fan_out_vectors_chunk_major_when_multiple_commits() {
+        // given — 2 chunks, 2 commit_shas. fan_out_vectors groups by chunk
+        // so outputs are [c0/a, c0/b, c1/a, c1/b]. Keeps MockVectorClient
+        // recording deterministic for assertion.
+        let c0 = Chunk::new_content("aaa", 0, ChunkSource::SessionLogChunk);
+        let c1 = Chunk::new_content("bbb", 1, ChunkSource::SessionLogChunk);
+        let embs: Vec<(Chunk, Vec<f32>)> = vec![(c0, vec![0.1]), (c1, vec![0.2])];
+        let commits = vec!["a".to_string(), "b".to_string()];
+
+        // when
+        let vecs = fan_out_vectors(&embs, "doc0", &commits);
+
+        // then
+        assert_eq!(vecs.len(), 4);
+        assert_eq!(vecs[0].id, "doc0:0:a");
+        assert_eq!(vecs[1].id, "doc0:0:b");
+        assert_eq!(vecs[2].id, "doc0:1:a");
+        assert_eq!(vecs[3].id, "doc0:1:b");
+    }
+
+    #[test]
+    fn should_map_chunk_source_to_vector_source_type() {
+        // given/when/then
+        assert_eq!(
+            source_type_tag(ChunkSource::SessionSummary),
+            "session_summary"
+        );
+        assert_eq!(
+            source_type_tag(ChunkSource::SessionPrompt),
+            "session_prompt"
+        );
+        assert_eq!(
+            source_type_tag(ChunkSource::SessionLogChunk),
+            "session_log_chunk"
+        );
+        assert_eq!(source_type_tag(ChunkSource::Issue), "issue");
     }
 }
