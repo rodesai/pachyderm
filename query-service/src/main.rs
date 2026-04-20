@@ -4,7 +4,9 @@ use anyhow::Context;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use query_service::{AppState, AuthState, HttpDdbClient, HttpVectorSearchClient};
+use query_service::{
+    AppState, AuthState, HttpDdbClient, HttpS3ExcerptClient, HttpVectorSearchClient,
+};
 use recall_embed::MockEmbedder;
 
 #[tokio::main]
@@ -48,7 +50,21 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("build ddb sessions client")?,
     );
-    let state = AppState::new(AuthState::new(secret), embedder, vector_client, ddb_client);
+    // M3-4: S3 excerpt client for the merge/decorate step. Reads
+    // RECALL_S3_ENDPOINT / RECALL_S3_BUCKET_RAW from env, aligning with
+    // consumer/src/writer.rs's `Writer::from_env`.
+    let s3_client = Arc::new(
+        HttpS3ExcerptClient::from_env()
+            .await
+            .context("build s3 excerpt client")?,
+    );
+    let state = AppState::new(
+        AuthState::new(secret),
+        embedder,
+        vector_client,
+        ddb_client,
+        s3_client,
+    );
 
     let app = query_service::router_with_state(state);
     axum::serve(listener, app).await.context("axum::serve")?;

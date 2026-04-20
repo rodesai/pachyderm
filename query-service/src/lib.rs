@@ -3,14 +3,16 @@
 //! M3-1 delivered the router wiring, auth middleware, request/response
 //! types, and a stub `POST /v1/context` handler. M3-2 wired the
 //! semantic-retrieval branch (embed → vector search → `reason = "vector"`).
-//! M3-3 (this crate) wires the commit-retrieval branch: the handler
-//! now queries the `commit_to_sessions` DDB GSI for the request's
-//! `commit_shas`, enriches each hit from the base table, and returns one
+//! M3-3 wired the commit-retrieval branch: the handler queries the
+//! `commit_to_sessions` DDB GSI for the request's `commit_shas`, enriches
+//! each hit from the base table, and returns one
 //! [`ContextResult`](crate::types::ContextResult) per match with
-//! `reason = "commit"`. The handler runs both branches in parallel via
-//! `tokio::join!` and concatenates their results for now — M3-4
-//! replaces the concatenation with the real merge / rerank / excerpt
-//! decoration step from PLAN §3.6.
+//! `reason = "commit"`. M3-4 (this crate) replaces the placeholder
+//! concat+truncate with the real merge step from PLAN §3.6:
+//! `source_id` union, `max(semantic, commit) + 0.1` bonus when both
+//! branches contributed, sort by score desc, truncate to `k`, then decorate
+//! each surviving result with an excerpt fetched in parallel from the
+//! consumer's `recall-raw` S3 bucket.
 //!
 //! See `PLAN.md` section 3.6 for the endpoint contract.
 
@@ -24,7 +26,9 @@ use tower_http::trace::TraceLayer;
 pub mod auth;
 pub mod commit_branch;
 pub mod ddb_client;
+pub mod merge;
 pub mod routes;
+pub mod s3_client;
 pub mod semantic;
 pub mod types;
 pub mod vector_search;
@@ -32,6 +36,10 @@ pub mod vector_search;
 pub use auth::AuthState;
 pub use ddb_client::{
     DdbError, DdbSessionsClient, HttpDdbClient, MockDdbSessionsClient, SessionMatch,
+};
+pub use merge::merge_branches;
+pub use s3_client::{
+    ExcerptError, HttpS3ExcerptClient, MockS3ExcerptClient, S3ExcerptClient, EXCERPT_MAX_CHARS,
 };
 pub use vector_search::{
     HttpVectorSearchClient, MockVectorSearchClient, SearchError, SearchFilter, SearchHit,
@@ -44,14 +52,16 @@ use recall_embed::Embedder;
 ///
 /// Lives on `axum::extract::State<AppState>` — chosen over per-dep extractors
 /// because every `/v1/*` route needs auth + embedder + vector search + the
-/// DDB client. Bundling them reduces handler signatures and lets tests
-/// construct a single state value that mirrors production.
+/// DDB client + the S3 excerpt client. Bundling them reduces handler
+/// signatures and lets tests construct a single state value that mirrors
+/// production.
 #[derive(Clone)]
 pub struct AppState {
     pub auth: AuthState,
     pub embedder: Arc<dyn Embedder>,
     pub vector_client: Arc<dyn VectorSearchClient>,
     pub ddb_client: Arc<dyn DdbSessionsClient>,
+    pub s3_client: Arc<dyn S3ExcerptClient>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -61,6 +71,7 @@ impl std::fmt::Debug for AppState {
             .field("embedder", &"<dyn Embedder>")
             .field("vector_client", &"<dyn VectorSearchClient>")
             .field("ddb_client", &"<dyn DdbSessionsClient>")
+            .field("s3_client", &"<dyn S3ExcerptClient>")
             .finish()
     }
 }
@@ -74,12 +85,14 @@ impl AppState {
         embedder: Arc<dyn Embedder>,
         vector_client: Arc<dyn VectorSearchClient>,
         ddb_client: Arc<dyn DdbSessionsClient>,
+        s3_client: Arc<dyn S3ExcerptClient>,
     ) -> Self {
         Self {
             auth,
             embedder,
             vector_client,
             ddb_client,
+            s3_client,
         }
     }
 }

@@ -2,9 +2,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use futures::future::join_all;
 use serde_json::json;
 
 use crate::commit_branch::run_commit_branch;
+use crate::merge::merge_branches;
+use crate::s3_client::S3ExcerptClient;
 use crate::semantic::run_semantic_branch;
 use crate::types::{ContextRequest, ContextResponse, ContextResult};
 use crate::AppState;
@@ -16,11 +19,12 @@ pub async fn healthz() -> &'static str {
 /// `POST /v1/context`.
 ///
 /// Validates the request shape, runs the semantic + commit branches
-/// concurrently, concatenates their results, and truncates to `k`. The
-/// real merge / rerank / excerpt-decoration step (M3-4) replaces this
-/// concatenation with a `source_id` union + score `max(semantic,
-/// normalized_commit) + 0.1 both-branch bonus` + S3 excerpt fetch per
-/// PLAN §3.6.
+/// concurrently, merges + reranks per PLAN §3.6 (`source_id` union,
+/// `max(semantic, commit) + 0.1` bonus when both branches contributed,
+/// sort desc, truncate to `k`), then decorates each surviving result with
+/// an excerpt fetched in parallel from S3. S3 fetch failures degrade
+/// gracefully — the result is returned with an empty `summary_excerpt`
+/// rather than failing the whole request.
 pub async fn post_context(
     State(state): State<AppState>,
     Json(req): Json<ContextRequest>,
@@ -69,46 +73,96 @@ pub async fn post_context(
         }
     };
 
-    // TODO(M3-4): replace this concatenation with the real merge step —
-    // `source_id` union, `max(semantic, normalized_commit)` + 0.1 both-
-    // branch bonus, then excerpt decoration from S3. For this PR we keep
-    // both lists intact (semantic first, commit second) and cap at k.
-    let total_hits = semantic.len() + commit.len();
-    let results = truncate_to_k(semantic, commit, req.k);
+    let pre_merge = semantic.len() + commit.len();
+    let mut merged = merge_branches(semantic, commit, req.k);
+
+    // Excerpt decoration per PLAN §3.6 step 4. We fan out one
+    // `fetch_excerpt` per surviving result and await them concurrently
+    // via `futures::future::join_all`. Per-result failure logs a `warn!`
+    // and leaves the excerpt empty — the response still surfaces the
+    // doc, the consumer of the API is no worse off than a missing
+    // ingest.
+    decorate_with_excerpts(&*state.s3_client, &req.repo, &mut merged).await;
 
     tracing::info!(
         repo = %req.repo,
         k = req.k,
         commit_shas = req.commit_shas.len(),
         include_issues = req.include_issues,
-        hit_count = results.len(),
-        pre_truncate = total_hits,
-        "context served (semantic + commit branches concatenated; merge lands in M3-4)"
+        hit_count = merged.len(),
+        pre_merge_count = pre_merge,
+        "context served (semantic+commit merged + excerpt-decorated)"
     );
 
-    Json(ContextResponse { results }).into_response()
+    Json(ContextResponse { results: merged }).into_response()
 }
 
-/// Concatenate semantic + commit results and truncate to `k`. Extracted as
-/// its own helper so M3-4 can drop a full merge implementation in one
-/// place without perturbing the handler wiring. Ordering: semantic first,
-/// then commit — matches PLAN §3.6's step ordering so the concat preserves
-/// the "semantic is the primary channel" bias until rerank lands.
-pub(crate) fn truncate_to_k(
-    semantic: Vec<ContextResult>,
-    commit: Vec<ContextResult>,
-    k: usize,
-) -> Vec<ContextResult> {
-    let mut out = Vec::with_capacity(semantic.len() + commit.len());
-    out.extend(semantic);
-    out.extend(commit);
-    out.truncate(k);
-    out
+/// Concurrently fetch an excerpt from S3 for each result and populate the
+/// `summary_excerpt` field in-place. S3 is the source of truth for the
+/// raw doc body — we mirror the consumer's S3 key shape
+/// (`{type}/{repo}/{source_id}/{document_id}.json`) via
+/// [`crate::HttpS3ExcerptClient::build_key`]. The `source_id` here is the
+/// session ULID (or issue dedupe-key for issues), which matches the
+/// `source_id` segment in the consumer's key.
+///
+/// **Note on `document_id`**: the commit branch carries
+/// `source_id == session_id` but doesn't propagate the underlying
+/// `document_id` (the `session_id` IS the `source_id`; a session has
+/// multiple documents — summary, prompt, log — under the same
+/// `session_id` prefix). The S3 key requires BOTH `source_id` and
+/// `document_id`. For the prototype we collapse: when the result has the
+/// same `source_id` and `document_id` semantics (semantic-branch hits set
+/// `source_id == document_id` per `semantic::hit_to_context_result`), we
+/// use the `source_id` for both. A follow-up task can split these once the
+/// `SoR` exposes the "primary document for session" mapping.
+async fn decorate_with_excerpts(
+    s3: &dyn S3ExcerptClient,
+    repo: &str,
+    results: &mut [ContextResult],
+) {
+    let fetches = results.iter().map(|r| {
+        let source_type = r.source_type.clone();
+        let source_id = r.source_id.clone();
+        // For semantic-branch hits, source_id == document_id (set by
+        // `semantic::hit_to_context_result` from the vector attribute).
+        // For commit-branch hits, source_id == session_id and the summary
+        // document lives at the same prefix; using source_id for both
+        // segments gives the best-available pointer until the SoR exposes
+        // the primary-document mapping.
+        let document_id = source_id.clone();
+        async move {
+            s3.fetch_excerpt(&source_type, repo, &source_id, &document_id)
+                .await
+        }
+    });
+    let outcomes = join_all(fetches).await;
+
+    for (r, outcome) in results.iter_mut().zip(outcomes) {
+        match outcome {
+            Ok(Some(excerpt)) => r.summary_excerpt = excerpt,
+            Ok(None) => {
+                // NoSuchKey — leave excerpt empty. Don't log: missing
+                // objects are an expected steady-state for hits whose
+                // backing doc hasn't finished ingesting yet.
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    source_id = %r.source_id,
+                    source_type = %r.source_type,
+                    "s3 excerpt fetch failed; falling back to empty excerpt"
+                );
+                r.summary_excerpt = String::new();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3_client::MockS3ExcerptClient;
+    use std::sync::Arc;
 
     fn result(reason: &str, source_id: &str, score: f32) -> ContextResult {
         ContextResult {
@@ -123,41 +177,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn should_truncate_to_k_results() {
-        // given — 3 semantic + 3 commit = 6 total.
-        let semantic = vec![
-            result("vector", "v1", 0.9),
-            result("vector", "v2", 0.8),
-            result("vector", "v3", 0.7),
+    #[tokio::test]
+    async fn should_decorate_results_with_excerpts_from_s3() {
+        // given — three results; mock client seeded with a body for one of
+        // them. The other two get NoSuchKey → empty excerpt.
+        let s3: Arc<dyn S3ExcerptClient> = Arc::new(MockS3ExcerptClient::new().with_body(
+            "session_summary",
+            "rodesai/pachyderm",
+            "01JS_X",
+            "01JS_X",
+            r#"{"summary":"the X session"}"#,
+        ));
+        let mut results = vec![
+            result("vector", "01JS_X", 0.5),
+            result("commit", "01JS_Y", 0.4),
+            result("vector", "01JS_Z", 0.3),
         ];
-        let commit = vec![
-            result("commit", "c1", 1.0),
-            result("commit", "c2", 0.5),
-            result("commit", "c3", 0.25),
-        ];
-
-        // when — truncate to 4.
-        let out = truncate_to_k(semantic, commit, 4);
-
-        // then — semantic-first ordering is preserved.
-        assert_eq!(out.len(), 4);
-        assert_eq!(out[0].source_id, "v1");
-        assert_eq!(out[1].source_id, "v2");
-        assert_eq!(out[2].source_id, "v3");
-        assert_eq!(out[3].source_id, "c1");
-    }
-
-    #[test]
-    fn should_return_all_results_when_k_exceeds_total() {
-        // given
-        let semantic = vec![result("vector", "v1", 0.5)];
-        let commit = vec![result("commit", "c1", 1.0)];
 
         // when
-        let out = truncate_to_k(semantic, commit, 50);
+        decorate_with_excerpts(&*s3, "rodesai/pachyderm", &mut results).await;
 
         // then
-        assert_eq!(out.len(), 2);
+        assert_eq!(results[0].summary_excerpt, "the X session");
+        assert_eq!(results[1].summary_excerpt, "");
+        assert_eq!(results[2].summary_excerpt, "");
+    }
+
+    #[tokio::test]
+    async fn should_leave_excerpt_empty_when_s3_fetch_fails() {
+        // given
+        let s3: Arc<dyn S3ExcerptClient> =
+            Arc::new(MockS3ExcerptClient::new().fail_for("01JS_BAD", "transient"));
+        let mut results = vec![result("vector", "01JS_BAD", 0.5)];
+
+        // when
+        decorate_with_excerpts(&*s3, "rodesai/pachyderm", &mut results).await;
+
+        // then
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].summary_excerpt, "");
     }
 }

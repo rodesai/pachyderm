@@ -72,4 +72,8 @@ aws-sdk-dynamodb = "1"
 tar = "0.4"
 flate2 = "1"
 wiremock = "0.6"
+# `futures::future::join_all` is the simplest concurrent-fetch primitive for
+# the M3-4 S3 excerpt decoration step in query-service. Keep at workspace
+# scope so future fan-out callsites pick the same version.
+futures = "0.3"
 

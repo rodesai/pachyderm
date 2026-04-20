@@ -4,7 +4,8 @@ use axum_test::TestServer;
 use query_service::types::ContextResult;
 use query_service::{
     router_with_state, AppState, AuthState, DdbSessionsClient, HttpVectorSearchClient,
-    MockDdbSessionsClient, MockVectorSearchClient, SearchHit, SessionMatch, VectorSearchClient,
+    MockDdbSessionsClient, MockS3ExcerptClient, MockVectorSearchClient, S3ExcerptClient, SearchHit,
+    SessionMatch, VectorSearchClient,
 };
 use recall_embed::{Embedder, MockEmbedder};
 use serde_json::{json, Value};
@@ -12,8 +13,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Build a test server with a mock embedder + mock vector client + mock
-/// DDB client. Tests that want to inspect / seed results pass their own
-/// clients in via the fuller builder below.
+/// DDB client + mock S3 excerpt client. Tests that want to inspect / seed
+/// results pass their own clients in via the fuller builders below.
 fn server_with(vector_client: Arc<dyn VectorSearchClient>) -> TestServer {
     server_with_clients(vector_client, Arc::new(MockDdbSessionsClient::new()))
 }
@@ -22,11 +23,24 @@ fn server_with_clients(
     vector_client: Arc<dyn VectorSearchClient>,
     ddb_client: Arc<dyn DdbSessionsClient>,
 ) -> TestServer {
+    server_with_all(
+        vector_client,
+        ddb_client,
+        Arc::new(MockS3ExcerptClient::new()),
+    )
+}
+
+fn server_with_all(
+    vector_client: Arc<dyn VectorSearchClient>,
+    ddb_client: Arc<dyn DdbSessionsClient>,
+    s3_client: Arc<dyn S3ExcerptClient>,
+) -> TestServer {
     let state = AppState::new(
         AuthState::new("test-secret"),
         Arc::new(MockEmbedder::default_1024()) as Arc<dyn Embedder>,
         vector_client,
         ddb_client,
+        s3_client,
     );
     TestServer::new(router_with_state(state)).expect("build TestServer")
 }
@@ -445,6 +459,7 @@ async fn should_return_500_when_embedder_fails() {
         Arc::new(ExplodingEmbedder) as Arc<dyn Embedder>,
         Arc::new(MockVectorSearchClient::new()),
         Arc::new(MockDdbSessionsClient::new()),
+        Arc::new(MockS3ExcerptClient::new()),
     );
     let server = TestServer::new(router_with_state(state)).expect("build TestServer");
 
@@ -917,4 +932,242 @@ async fn should_truncate_to_k_results() {
     let body: Value = response.json();
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 4, "must truncate 6 total hits down to k=4");
+}
+
+// ---------------- M3-4 merge / rerank / S3 excerpt tests ----------------
+
+#[tokio::test]
+async fn should_return_merged_results_with_excerpts_from_s3() {
+    // given — one semantic hit (01JS_SEM) and one commit hit (01JS_COMMIT).
+    // S3 mock seeded with bodies for both, so the response carries excerpts.
+    let semantic_hits = vec![SearchHit {
+        id: "01JS_SEM:0".into(),
+        score: 0.91,
+        attributes: json!({
+            "source_type": "session_summary",
+            "document_id": "01JS_SEM",
+            "commit_sha": "sha-sem",
+            "started_at": "2026-04-19T00:00:00Z",
+        }),
+    }];
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_sessions(vec![session_match("01JS_COMMIT", &["sha-aaa"])]),
+    );
+    let s3: Arc<dyn S3ExcerptClient> = Arc::new(
+        MockS3ExcerptClient::new()
+            .with_body(
+                "session_summary",
+                "rodesai/pachyderm",
+                "01JS_SEM",
+                "01JS_SEM",
+                r#"{"summary":"the SEM session was about chunking"}"#,
+            )
+            .with_body(
+                "session_summary",
+                "rodesai/pachyderm",
+                "01JS_COMMIT",
+                "01JS_COMMIT",
+                r#"{"summary":"the COMMIT session linked sha-aaa"}"#,
+            ),
+    );
+    let server = server_with_all(vector, ddb, s3);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa"],
+            "k": 10
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "two distinct source_ids");
+    let by_id: std::collections::HashMap<&str, &Value> = results
+        .iter()
+        .map(|r| (r["source_id"].as_str().unwrap(), r))
+        .collect();
+    assert_eq!(
+        by_id["01JS_SEM"]["summary_excerpt"],
+        "the SEM session was about chunking"
+    );
+    assert_eq!(
+        by_id["01JS_COMMIT"]["summary_excerpt"],
+        "the COMMIT session linked sha-aaa"
+    );
+}
+
+#[tokio::test]
+async fn should_boost_score_by_0_1_when_source_id_in_both_branches() {
+    // given — semantic and commit branches BOTH hit `01JS_BOTH`. Semantic
+    // score 0.5; commit coverage 1.0 (1 of 1 commits). Expected merged
+    // score: max(0.5, 1.0) + 0.1 = 1.1.
+    let semantic_hits = vec![SearchHit {
+        id: "01JS_BOTH:0".into(),
+        score: 0.5,
+        attributes: json!({
+            "source_type": "session_summary",
+            "document_id": "01JS_BOTH",
+            "commit_sha": "sha-aaa",
+            "started_at": "2026-04-19T00:00:00Z",
+        }),
+    }];
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new().with_sessions(vec![session_match("01JS_BOTH", &["sha-aaa"])]),
+    );
+    let server = server_with_clients(vector, ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa"],
+            "k": 10
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "must dedupe by source_id");
+    assert_eq!(results[0]["source_id"], "01JS_BOTH");
+    assert_eq!(results[0]["reason"], "both");
+    let score = results[0]["score"].as_f64().unwrap();
+    assert!(
+        (score - 1.1).abs() < 1e-4,
+        "expected max(0.5,1.0)+0.1 = 1.1, got {score}"
+    );
+}
+
+#[tokio::test]
+async fn should_fallback_to_empty_excerpt_when_s3_fetch_fails() {
+    // given — one semantic hit; S3 mock configured to fail for its document_id.
+    let semantic_hits = vec![SearchHit {
+        id: "01JS_X:0".into(),
+        score: 0.7,
+        attributes: json!({
+            "source_type": "session_summary",
+            "document_id": "01JS_X",
+            "commit_sha": "sha-x",
+            "started_at": "2026-04-19T00:00:00Z",
+        }),
+    }];
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(MockDdbSessionsClient::new());
+    let s3: Arc<dyn S3ExcerptClient> =
+        Arc::new(MockS3ExcerptClient::new().fail_for("01JS_X", "transient"));
+    let server = server_with_all(vector, ddb, s3);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "k": 5
+        }))
+        .await;
+
+    // then — request still succeeds; excerpt is empty.
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["summary_excerpt"], "",
+        "s3 fetch failure must degrade to empty, not 500"
+    );
+    assert_eq!(results[0]["source_id"], "01JS_X");
+}
+
+#[tokio::test]
+async fn should_honor_k_across_merged_output() {
+    // given — 3 unique semantic hits (scores 0.9, 0.8, 0.7) + 3 unique
+    // commit hits (coverage 1.0, 0.5, 0.5 from 1/2 commits each). With
+    // k=2 the merged top-2 must be: the 1.0-coverage commit hit AND the
+    // 0.9 semantic hit. The other 4 are dropped.
+    let semantic_hits = vec![
+        SearchHit {
+            id: "01JS_SEM_A:0".into(),
+            score: 0.9,
+            attributes: json!({
+                "source_type": "session_summary",
+                "document_id": "01JS_SEM_A",
+                "commit_sha": "sha-x",
+                "started_at": "2026-04-19T00:00:00Z",
+            }),
+        },
+        SearchHit {
+            id: "01JS_SEM_B:0".into(),
+            score: 0.8,
+            attributes: json!({
+                "source_type": "session_summary",
+                "document_id": "01JS_SEM_B",
+                "commit_sha": "sha-x",
+                "started_at": "2026-04-19T00:00:00Z",
+            }),
+        },
+        SearchHit {
+            id: "01JS_SEM_C:0".into(),
+            score: 0.7,
+            attributes: json!({
+                "source_type": "session_summary",
+                "document_id": "01JS_SEM_C",
+                "commit_sha": "sha-x",
+                "started_at": "2026-04-19T00:00:00Z",
+            }),
+        },
+    ];
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(MockDdbSessionsClient::new().with_sessions(vec![
+        session_match("01JS_FULL", &["sha-aaa", "sha-bbb"]),
+        session_match("01JS_HALF_A", &["sha-aaa"]),
+        session_match("01JS_HALF_B", &["sha-bbb"]),
+    ]));
+    let server = server_with_clients(vector, ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa", "sha-bbb"],
+            "k": 2
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "k=2 must truncate after merging");
+    // Top: the 1.0-coverage commit hit; second: the 0.9 semantic hit.
+    let top_ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["source_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        top_ids.contains(&"01JS_FULL"),
+        "1.0-coverage commit hit must survive truncate, got {top_ids:?}"
+    );
+    assert!(
+        top_ids.contains(&"01JS_SEM_A"),
+        "0.9 semantic hit must survive truncate, got {top_ids:?}"
+    );
 }
