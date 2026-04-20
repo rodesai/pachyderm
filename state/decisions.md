@@ -210,3 +210,38 @@ Thin-client PRs should not be used to dodge an otherwise-legitimate
 path dep — the "thick lib" precondition is load-bearing. If an
 upstream publishes a lean lib (e.g. `opendata-ingest` at M1-3),
 depend on it; don't roll parallel infrastructure for novelty's sake.
+
+## 2026-04-19: S3 read paths get separate traits when contracts differ
+**Context:** Wave-19 landed two query-service PRs in parallel, each with
+its own S3-reading trait: M3-4 introduced `S3ExcerptClient`
+(`fetch_excerpt` → `Option<String>`, lossy, capped to `EXCERPT_MAX_CHARS`
+= 300, JSON-aware: pulls the `summary` field when present), and M3-5
+introduced `S3RawClient` (`fetch_raw_document` / `fetch_raw_by_key` →
+`Bytes`, verbatim). M3-5's module docs speculated that the Orchestrator
+might merge the two into an `S3DocumentClient` at merge time. Reviewing
+the contracts side-by-side made clear that collapsing them would force
+one callsite to carry the other's concerns: excerpt callers would get
+unbounded bytes they must still truncate + UTF-8-decode + JSON-peek, and
+raw-doc callers would pay for JSON parsing they don't need.
+**Decision:** When two S3 (or other SoR) read paths share only the
+underlying store but differ in contract (lossy vs verbatim; bounded vs
+streaming; decoded vs raw), keep them as separate traits. Don't collapse
+to a single client trait "because it's the same bucket." The store is an
+implementation detail; the contract is what callers bind against. In the
+query-service today that's `S3ExcerptClient` + `S3RawClient` on
+`AppState` as two distinct `Arc<dyn …>` fields. Both may wrap the same
+`aws_sdk_s3::Client` instance internally — that's fine; the trait-level
+separation is about the caller's contract, not about connection
+economy.
+**Consequences:** (1) Future Reviewers don't push back on "why two S3
+traits" when the contracts genuinely differ — this entry is the prior.
+(2) Two `Arc<dyn …>` fields on `AppState` is a small price; 6 fields
+post-wave-19-merge is still easily within reason. (3) This decision does
+NOT license proliferation: if a new S3 read path has the SAME contract
+as an existing one (same return type, same error shape), fold it into
+the existing trait. (4) Same principle generalizes to DDB / other SoR
+reads where contracts differ; see also the `DdbSessionsClient` extension
+choice in M3-5 (kept as one trait because all three methods are the
+same `Result<Option<Detail>, DdbError>` read-shape against a single DDB
+connection, only the lookup key varies — the opposite end of this
+spectrum).

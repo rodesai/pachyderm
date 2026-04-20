@@ -1,0 +1,12 @@
+{
+  "session_id": "01JSJBREV8RKPJMQPRDBVK7F6B",
+  "role": "reviewer",
+  "tick": 17,
+  "wave": 19,
+  "started_at": "2026-04-19T00:00:00Z",
+  "finished_at": "2026-04-19T00:00:00Z",
+  "repo": "rodesai/pachyderm",
+  "branch": "main",
+  "commits": [],
+  "tags": ["reviewer", "M3-4", "M3-5", "wave-19", "tick-017"]
+}
