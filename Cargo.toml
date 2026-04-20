@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "cli",
+    "compose-smoke",
     "consumer",
     "crates/recall-chunk",
     "crates/recall-common",

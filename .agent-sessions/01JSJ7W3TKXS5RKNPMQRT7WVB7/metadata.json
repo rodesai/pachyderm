@@ -1,0 +1,16 @@
+{
+  "session_id": "01JSJ7W3TKXS5RKNPMQRT7WVB7",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T09:45:00Z",
+  "commit_shas": [],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/compose-integration-test",
+  "tags": [
+    "worker-3",
+    "phase-1",
+    "m1-7"
+  ],
+  "ingested": false
+}

@@ -42,9 +42,37 @@ jobs:
   compose-smoke:
     name: compose smoke
     runs-on: ubuntu-latest
+    # Shared env for every step in this job. The smoke binary,
+    # `recall push`, ingestion-service, and consumer all read the same
+    # set (see compose/.env.example for the in-compose-network variant;
+    # the CI runner uses `localhost` since services expose host ports).
+    env:
+      # Endpoints — host-port view from the CI runner.
+      RECALL_INGESTION_URL: http://localhost:8080
+      RECALL_S3_ENDPOINT: http://localhost:9000
+      RECALL_S3_BUCKET_INGEST: recall-ingest
+      RECALL_S3_BUCKET_RAW: recall-raw
+      RECALL_DDB_ENDPOINT: http://localhost:8000
+      RECALL_DDB_SESSIONS_TABLE: recall_sessions
+      RECALL_VECTOR_ENDPOINT: http://localhost:7700
+      # Ingestion-service config.
+      RECALL_INGESTION_AUTH_SECRET: ci-test-secret
+      RECALL_INGESTION_REPO_DEFAULT: test/repo
+      # AWS SDK creds for MinIO + DDB-Local. Dummy values are fine —
+      # compose-local stacks don't validate SigV4 signatures.
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+      AWS_ALLOW_HTTP: "true"
+      RUST_LOG: info,recall=debug,ingestion_service=debug,recall_consumer=debug
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rust-version: 1.94.0
 
       - name: Bring up compose stack
         run: docker compose -f compose/docker-compose.yml up -d
@@ -107,10 +135,93 @@ jobs:
             exit 1
           fi
 
+      - name: Build workspace binaries
+        # Pre-build the binaries the smoke needs so the background
+        # processes come up fast. `--bin` caps the build to what we
+        # actually exercise; pre-building here also warms the cargo
+        # cache for the `cargo run --bin compose-smoke` step below.
+        run: |
+          cargo build \
+            --bin recall \
+            --bin ingestion-service \
+            --bin recall-consumer \
+            --bin compose-smoke
+
+      - name: Start ingestion-service (background)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke-logs
+          # Run via `cargo run --bin` so cargo picks up the just-built
+          # target artifact and forwards stdout/stderr. `nohup` + `&`
+          # detaches from the step's shell; PID + log file are captured
+          # for the teardown step.
+          nohup cargo run --quiet --bin ingestion-service \
+            > .smoke-logs/ingestion-service.log 2>&1 &
+          echo $! > .smoke-logs/ingestion-service.pid
+          echo "ingestion-service PID: $(cat .smoke-logs/ingestion-service.pid)"
+
+      - name: Start recall-consumer (background)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .smoke-logs
+          nohup cargo run --quiet --bin recall-consumer \
+            > .smoke-logs/recall-consumer.log 2>&1 &
+          echo $! > .smoke-logs/recall-consumer.pid
+          echo "recall-consumer PID: $(cat .smoke-logs/recall-consumer.pid)"
+
+      - name: Run compose-smoke harness
+        # The harness itself waits for /healthz (up to 60s) and polls
+        # DDB for the landed row — no explicit sleep needed here.
+        run: cargo run --quiet --bin compose-smoke
+
       - name: Show compose state
         if: always()
         run: docker compose -f compose/docker-compose.yml ps
 
-      - name: Tear down
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-smoke-logs
+          path: |
+            .smoke-logs/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose -f compose/docker-compose.yml logs --tail=200
+
+      - name: Dump ingestion-service + consumer logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          for f in .smoke-logs/ingestion-service.log .smoke-logs/recall-consumer.log; do
+            if [[ -f "$f" ]]; then
+              echo "===== $f (tail) ====="
+              tail -n 200 "$f" || true
+            fi
+          done
+
+      - name: Tear down background processes
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          for pidfile in .smoke-logs/ingestion-service.pid .smoke-logs/recall-consumer.pid; do
+            if [[ -f "$pidfile" ]]; then
+              pid=$(cat "$pidfile")
+              echo "killing $pidfile -> $pid"
+              kill "$pid" 2>/dev/null || true
+              # Give it a moment to shut down gracefully, then SIGKILL
+              # if it's still around.
+              sleep 1
+              kill -9 "$pid" 2>/dev/null || true
+            fi
+          done
+
+      - name: Tear down compose stack
         if: always()
         run: docker compose -f compose/docker-compose.yml down -v

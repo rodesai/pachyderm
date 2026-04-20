@@ -1,0 +1,45 @@
+[package]
+name = "compose-smoke"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "compose-smoke"
+path = "src/main.rs"
+
+# M1-7: end-to-end compose round-trip harness.
+#
+# This crate is binary-only; the binary itself is the integration test.
+# CI runs `cargo run --bin compose-smoke` after bringing up the compose
+# stack + launching the ingestion-service / consumer as background
+# processes. The harness waits for readiness, shells out to `recall push`,
+# then polls DDB for the landed row + verifies MinIO has the raw object.
+#
+# See PLAN.md §5.3 (CI scope). The first end-to-end run happens in GitHub
+# Actions; locally `compose/smoke.sh` is the equivalent entrypoint.
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+# AWS SDK clients talk to MinIO (S3-compatible) + DynamoDB-Local over
+# custom endpoint URLs. No cloud creds; dummy `minioadmin` creds are
+# fine against compose.
+aws-config = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+aws-sdk-dynamodb = { workspace = true }
+# recall-schema gives us `new_ulid()` for the fake session and the
+# frozen session.v1.json shape for fake metadata.
+recall-schema = { path = "../crates/recall-schema" }
+# JSON encoding for the fake `metadata.json` we drop into the temp
+# session dir before shelling out to `recall push`.
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
