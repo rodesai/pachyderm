@@ -6,13 +6,14 @@ use crate::commands::init::{self, InitArgs};
 use crate::commands::link_commits::{self, LinkCommitsArgs};
 use crate::commands::log::{self, LogArgs};
 use crate::commands::push::{self, PushArgs};
+use crate::commands::query::{self, QueryArgs};
 use crate::commands::summarize::{self, SummarizeArgs};
 
 /// `recall` — CLI for managing agent session artifacts.
 ///
 /// Subcommands land in a handful of PRs: M0-3 shipped `init`, M0-4 added
-/// `log`, M0-5 added `summarize`, M0-6 added `link-commits`; M1-6 adds
-/// `push`.
+/// `log`, M0-5 added `summarize`, M0-6 added `link-commits`; M1-6 added
+/// `push`; M3-6 adds `query`.
 #[derive(Debug, Parser)]
 #[command(
     name = "recall",
@@ -54,6 +55,11 @@ pub enum Command {
     /// CI-driven push on merge to `main` (see PLAN.md §3.2).
     #[command(about = "Push a session to the Ingestion Service (local testing)")]
     Push(PushArgs),
+
+    /// POST a prompt + optional commit SHAs to the Query Service and
+    /// pretty-print the ranked results (or `--json` the raw response).
+    #[command(about = "Query the Query Service for ranked context")]
+    Query(QueryArgs),
 }
 
 /// Dispatch a parsed CLI invocation to the appropriate subcommand.
@@ -64,5 +70,6 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Summarize(args) => summarize::run(args),
         Command::LinkCommits(args) => link_commits::run(args),
         Command::Push(args) => push::run(args),
+        Command::Query(args) => query::run(args),
     }
 }

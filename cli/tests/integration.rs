@@ -1480,3 +1480,533 @@ fn should_send_gzipped_tarball_with_correct_magic_bytes() {
         "body must start with gzip magic 1f 8b, got {got:?}"
     );
 }
+
+// ────────────────────────── recall query (M3-6) ──────────────────────────
+//
+// The Query Service round-trip is exercised via `wiremock` — no real
+// query-service. Each test spins up a mock server, points `recall query`
+// at it via `--endpoint`, and asserts on the response printed by the
+// binary (pretty or JSON mode) + on the request body / headers the
+// mock captured.
+
+const QUERY_TEST_SECRET: &str = "query-test-secret";
+
+/// Run `recall query` with the pinned auth secret exported via env. Keeps
+/// the bearer out of argv + `/proc/<pid>/cmdline`, mirroring the
+/// recommended invocation shape.
+fn run_recall_query(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(recall_bin())
+        .args(args)
+        .env("RECALL_QUERY_AUTH_SECRET", QUERY_TEST_SECRET)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn recall query")
+}
+
+/// Build a sample `ContextResponse` body with N results so the pretty
+/// formatter has something to render. `commits` and `s3_url` vary so the
+/// test can spot a rendering regression that collapsed different results
+/// into the same output. Scores come from a small hand-picked descending
+/// sequence so the mock-seeded ranking matches what the client would see
+/// from the real merge/rerank step — and avoids a `usize as f32`
+/// precision-loss clippy hit.
+fn sample_results_body(n: usize) -> serde_json::Value {
+    const SCORES: [f32; 10] = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05];
+    let results: Vec<serde_json::Value> = (0..n)
+        .map(|i| {
+            let score = SCORES.get(i).copied().unwrap_or(0.01);
+            serde_json::json!({
+                "source_type": "session_summary",
+                "source_id": format!("01JSA_RESULT_{i}"),
+                "score": score,
+                "reason": if i % 2 == 0 { "both" } else { "vector" },
+                "commits": [format!("abc{i:04}")],
+                "summary_excerpt": format!("excerpt for result {i}"),
+                "s3_url": format!("s3://recall-raw/{i}"),
+                "started_at": "2026-04-19T10:00:00Z",
+            })
+        })
+        .collect();
+    serde_json::json!({ "results": results })
+}
+
+#[test]
+fn should_query_with_202_empty_results_prints_no_results_message() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock query-service that returns 200 + an empty results
+    // array. The pretty formatter should print a "no results" marker so
+    // a caller can tell "healthy query, nothing matched" apart from
+    // "something broke".
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when: we run `recall query` against the mock
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "find a session about something",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success + a "no results" line + the header that names the prompt
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("# Recall results for \"find a session about something\""),
+        "pretty header missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("# 0 results"),
+        "should report 0-results count: {stdout}"
+    );
+    assert!(
+        stdout.contains("(no results)"),
+        "should surface the explicit no-results marker: {stdout}"
+    );
+}
+
+#[test]
+fn should_query_with_results_prints_formatted_output() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock returning 2 canned results
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(2)))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "find relevant sessions",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success + ranked lines [1] and [2] are emitted + the excerpt,
+    // reason, and s3 url all surface
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[1] score=0.900  reason=both"), "{stdout}");
+    assert!(
+        stdout.contains("[2] score=0.800  reason=vector"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("id=01JSA_RESULT_0"), "{stdout}");
+    assert!(stdout.contains("id=01JSA_RESULT_1"), "{stdout}");
+    assert!(stdout.contains("excerpt: excerpt for result 0"), "{stdout}");
+    assert!(stdout.contains("s3: s3://recall-raw/0"), "{stdout}");
+}
+
+#[test]
+fn should_query_with_json_flag_prints_raw_json() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock returning 1 result
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(1)))
+            .mount(&server)
+            .await;
+    });
+
+    // when: --json is passed
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "find me something",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+            "--json",
+        ],
+    );
+
+    // then: stdout is parseable JSON with the expected shape (no pretty
+    // decorations — no `[1]`, no `#` header)
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("json mode stdout must parse as JSON");
+    assert!(
+        parsed.get("results").is_some(),
+        "missing `results`: {parsed}"
+    );
+    let results = parsed["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 1, "should echo the mock's 1 result");
+    assert_eq!(
+        results[0]["source_id"].as_str(),
+        Some("01JSA_RESULT_0"),
+        "source_id must round-trip",
+    );
+    // Pretty markers must NOT appear.
+    assert!(
+        !stdout.contains("[1] score="),
+        "pretty output leaked in --json mode: {stdout}"
+    );
+    assert!(
+        !stdout.contains("# Recall results for"),
+        "pretty header leaked in --json mode: {stdout}"
+    );
+}
+
+#[test]
+fn should_query_fail_on_401_with_helpful_error() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock returning 401 Unauthorized — simulates a rejected
+    // bearer token
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({ "error": "unauthorized" })),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "anything",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: non-zero exit, stderr names 401 + points at the auth env var
+    assert!(
+        !output.status.success(),
+        "recall query must fail on 401: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("401") || stderr.contains("Unauthorized"),
+        "error should name 401: {stderr}"
+    );
+    assert!(
+        stderr.contains("RECALL_QUERY_AUTH_SECRET") || stderr.contains("auth-secret"),
+        "error should hint at the auth env var: {stderr}"
+    );
+}
+
+#[test]
+fn should_query_fail_on_500_with_retry_hint() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock returning 500 Internal Server Error — the server
+    // branch failed (vector / ddb / s3 outage) and we want the CLI to
+    // surface a "retry" hint rather than treat it as a hard failure.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_json(serde_json::json!({ "error": "internal_error" })),
+            )
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "anything",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: non-zero exit, stderr names 500 + suggests retrying
+    assert!(
+        !output.status.success(),
+        "recall query must fail on 500: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("500") || stderr.contains("Internal Server Error"),
+        "error should name 500: {stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("retry") || stderr.to_lowercase().contains("transient"),
+        "error should hint at retrying: {stderr}"
+    );
+}
+
+#[test]
+fn should_query_send_auth_bearer_header() {
+    use wiremock::matchers::{header, method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock whose match requires the exact Bearer header. Without
+    // the match fires the default 404 and the test fails — so a passing
+    // result is load-bearing evidence the client sent the header.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .and(header(
+                "authorization",
+                format!("Bearer {QUERY_TEST_SECRET}").as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(0)))
+            .mount(&server)
+            .await;
+    });
+
+    // when
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "x",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+        ],
+    );
+
+    // then: success (matcher only fires if Authorization was correct)
+    assert!(
+        output.status.success(),
+        "recall query failed — Authorization header likely wrong: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Parse the body out of the last-received wiremock request and return it
+/// as JSON. Panics if no request was captured.
+fn captured_query_body(
+    server: &wiremock::MockServer,
+    rt: &tokio::runtime::Runtime,
+) -> serde_json::Value {
+    let received = rt.block_on(server.received_requests());
+    let received = received.expect("wiremock must record requests");
+    let first = received
+        .first()
+        .expect("mock received no request at all — check the endpoint wiring");
+    serde_json::from_slice(&first.body).expect("body must be valid JSON")
+}
+
+#[test]
+fn should_send_all_commits_to_service() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock that accepts anything, then we inspect the body after
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(0)))
+            .mount(&server)
+            .await;
+    });
+
+    // when: we pass multiple --commits entries
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "x",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+            "--commits",
+            "abc1234",
+            "--commits",
+            "def5678",
+            "--commits",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // then: the body carries all three commits in argv order
+    let body = captured_query_body(&server, &rt);
+    let commits = body["commit_shas"]
+        .as_array()
+        .expect("commit_shas must be an array");
+    let as_strs: Vec<&str> = commits.iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(
+        as_strs,
+        vec![
+            "abc1234",
+            "def5678",
+            "0123456789abcdef0123456789abcdef01234567",
+        ]
+    );
+}
+
+#[test]
+fn should_respect_include_issues_flag() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock that accepts anything
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(0)))
+            .mount(&server)
+            .await;
+    });
+
+    // when: --include-issues is set
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "x",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+            "--include-issues",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // then: the body sets include_issues=true
+    let body = captured_query_body(&server, &rt);
+    assert_eq!(body["include_issues"].as_bool(), Some(true));
+    // And the pretty header echoes the flag.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("include_issues=true"),
+        "pretty header should echo include_issues: {stdout}"
+    );
+}
+
+#[test]
+fn should_use_k_from_flag() {
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // given: a mock that accepts anything
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_git_repo(tmp.path(), Some("https://github.com/rodesai/pachyderm.git"));
+    let (rt, server) = start_mock_server();
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(wm_path("/v1/context"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_results_body(0)))
+            .mount(&server)
+            .await;
+    });
+
+    // when: --k 42
+    let output = run_recall_query(
+        tmp.path(),
+        &[
+            "query",
+            "x",
+            "--repo",
+            "rodesai/pachyderm",
+            "--endpoint",
+            &server.uri(),
+            "--k",
+            "42",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "recall query failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // then: the body carries k=42 (not the default 10) and the pretty
+    // header echoes it
+    let body = captured_query_body(&server, &rt);
+    assert_eq!(body["k"].as_u64(), Some(42));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("k=42"),
+        "pretty header missing k=42: {stdout}"
+    );
+}
