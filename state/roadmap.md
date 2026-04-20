@@ -58,7 +58,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M5-1b `recall link-commits --all-on-branch` + CLAUDE.md touch-up (owner: worker-1, branch: recall/cli-link-commits-all-on-branch, merged 2026-04-19 @ eded923)
 - [x] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) (owner: worker-1, branch: recall/claude-md-query-kickoff, merged 2026-04-20 @ f483efc)
 - [x] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) (owner: worker-2, branch: recall/compose-smoke-e2e, merged 2026-04-20 @ 2af30f5)
-- [>] M5-3a Consumer stamps `repo` attribute on vector upserts so query-service's `eq(repo)` filter matches (bug surfaced by M5-3; mechanical fix) [depends: M5-3] (owner: worker-2, branch: recall/consumer-vector-repo-attr)
+- [x] M5-3a Consumer stamps `repo` attribute on vector upserts (owner: worker-2, branch: recall/consumer-vector-repo-attr, merged 2026-04-20 @ a64b782)
+- [>] H0 Phase 2 handoff — draft `EXECUTION-PHASE-2.md` per EXECUTION.md §7 (owner: worker-1, branch: recall/phase-2-handoff)
 
 ## Phase 1 exit gate
 - [ ] All M0–M5 above show `[x]`; `review-queue.md` and `blocked.md` are empty.
