@@ -1,16 +1,24 @@
 //! Recall Consumer binary entrypoint.
 //!
-//! Responsibilities (M1-4):
+//! M1-5 responsibilities:
 //! - Initialize `tracing` from `RUST_LOG`.
 //! - Load [`ConsumerConfig`] from the env; fail loudly on missing vars.
+//! - Build a [`CollectorSource`] (reads from the ingest bucket) and a
+//!   [`Writer`] (writes raw → `MinIO` + row → DDB).
 //! - Install SIGTERM + SIGINT handlers backed by a
 //!   [`CancellationToken`].
-//! - Call [`recall_consumer::run_forever`].
+//! - Call [`recall_consumer::run_forever`] with both components wired in.
 //!
-//! The loop itself is library code under `recall_consumer::runner`.
+//! Misconfigured env or an unreachable MinIO/DDB surfaces as a non-zero
+//! exit with a targeted diagnostic — no silent retry loops.
+
+use std::sync::Arc;
 
 use anyhow::Context;
-use recall_consumer::{run_forever, ConsumerConfig};
+use recall_consumer::{
+    run_forever, BatchSource, CollectorSource, CollectorSourceConfig, ConsumerConfig, EntryWriter,
+    Writer,
+};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -30,10 +38,28 @@ async fn main() -> anyhow::Result<()> {
         "recall-consumer: starting"
     );
 
+    // Writer — raw → MinIO + row → DDB.
+    let writer: Arc<dyn EntryWriter> = Arc::new(
+        Writer::from_env()
+            .await
+            .context("construct Writer from env (MinIO + DDB endpoints)")?,
+    );
+
+    // Source — `opendata_ingest::Collector` wrapped in a BatchSource.
+    // Uses the ingest bucket (NOT the raw bucket) — same split as
+    // PLAN §5.1: `recall-ingest` vs `recall-raw`.
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let source_cfg = CollectorSourceConfig::new(region, cfg.s3_bucket_ingest.clone());
+    let source: Arc<dyn BatchSource> = Arc::new(
+        CollectorSource::new(source_cfg)
+            .await
+            .context("construct CollectorSource (opendata_ingest::Collector)")?,
+    );
+
     let cancel = CancellationToken::new();
     spawn_signal_handlers(cancel.clone());
 
-    match run_forever(cfg, cancel).await {
+    match run_forever(cfg, source, writer, cancel).await {
         Ok(()) => {
             tracing::info!("recall-consumer: graceful shutdown");
             Ok(())

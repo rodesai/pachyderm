@@ -1,26 +1,23 @@
-//! Consumer loop — fetches batches from a [`BatchSource`], logs them,
-//! and acks.
+//! Consumer loop — fetches batches from a [`BatchSource`], decodes each
+//! entry, writes raw → `MinIO` + a session row → `DynamoDB` via an
+//! [`EntryWriter`](crate::writer::EntryWriter), and acks.
 //!
-//! **M1-4 scope**: skeleton only. A future milestone will replace
-//! `process_batch` with the real S3 put + embed + vector-upsert + DDB
-//! write sequence from `PLAN.md` §3.5. The seam is kept narrow: the
-//! current impl logs the batch and returns `Ok`, which is enough to
-//! exercise the fetch → process → ack → sleep rhythm end-to-end.
+//! M1-5 scope: full S3 + DDB vertical slice. No embedding / vector upsert
+//! (M2-3). No exactly-once restart (M2-5). Fail-loud on any per-entry
+//! error — the batch is NOT acked on failure, so a retry re-reads.
 //!
-//! ## Trait seam
+//! ## Trait seams
 //!
-//! [`BatchSource`] wraps a batch producer — the production impl that
-//! adapts `opendata_ingest::Collector` lands in **M1-5** alongside the
-//! raw-to-MinIO write (blocked this milestone by an upstream
-//! `Duration::from_mins` usage that our pinned Rust 1.88 toolchain
-//! rejects — see `consumer/Cargo.toml` for the full note). This
-//! mirrors the `RecallIngestor` pattern from `ingestion-service` — a
-//! one-impl trait whose only other caller is a test fake, which keeps
-//! the `CLAUDE.md` "no speculative abstractions" rule honest: the next
-//! PR adds the single real impl alongside.
+//! - [`BatchSource`] — production wraps `opendata_ingest::Collector` via
+//!   [`CollectorSource`](crate::collector_source::CollectorSource); tests
+//!   use an in-memory scripted source.
+//! - [`EntryWriter`](crate::writer::EntryWriter) — production is
+//!   [`Writer`](crate::writer::Writer) against `MinIO` + DDB-Local; tests
+//!   use [`MockWriter`](crate::writer::MockWriter) which records calls.
 
 #![allow(clippy::module_name_repetitions)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,6 +26,8 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ConsumerConfig;
+use crate::proto::{EntryDecodeError, EntryPayload};
+use crate::writer::{Entry, EntryWriter, WriteError};
 
 /// Errors the runner can surface back to the binary entrypoint.
 #[derive(Debug, Error)]
@@ -36,6 +35,22 @@ pub enum RunError {
     /// Underlying source (Collector or test fake) returned an error.
     #[error("collector error: {0}")]
     Collector(#[source] anyhow::Error),
+    /// Failed to decode a batch entry's JSON/base64 wire form.
+    #[error("entry decode failed (sequence={sequence}, index={index}): {source}")]
+    Decode {
+        sequence: u64,
+        index: usize,
+        #[source]
+        source: EntryDecodeError,
+    },
+    /// Writer (S3 or DDB) returned an error on one of the entries.
+    #[error("writer failed (sequence={sequence}, index={index}): {source}")]
+    Write {
+        sequence: u64,
+        index: usize,
+        #[source]
+        source: WriteError,
+    },
     /// Cancellation was observed mid-iteration — the runner has torn
     /// down cleanly and the binary should exit 0.
     #[error("cancelled")]
@@ -44,14 +59,14 @@ pub enum RunError {
 
 /// A single batch of entries pulled from the ingest manifest.
 ///
-/// Mirrors the shape of `opendata_ingest::CollectedBatch` — kept
-/// local to decouple the skeleton from the upstream types while the
-/// toolchain-pin issue is resolved (see module doc). The production
-/// `BatchSource` impl lands in M1-5 and will convert from
-/// `CollectedBatch` to this local shape 1:1.
+/// Mirrors the shape of `opendata_ingest::CollectedBatch`. The
+/// [`CollectorSource`](crate::collector_source::CollectorSource) wrapper
+/// does the 1:1 translation; the local type keeps the runner generic
+/// over the trait.
 #[derive(Debug, Clone)]
 pub struct Batch {
-    /// Opaque byte entries from the data batch.
+    /// Opaque byte entries from the data batch — each decodes to an
+    /// [`EntryPayload`] via `EntryPayload::decode`.
     pub entries: Vec<Bytes>,
     /// Queue sequence number of this batch. Passed back to
     /// [`BatchSource::ack`] after processing.
@@ -62,55 +77,43 @@ pub struct Batch {
 }
 
 /// Seam between the runner and the batch producer.
-///
-/// Production wires an `opendata_ingest::Collector` wrapper (M1-5).
-/// Tests use the in-memory `ScriptedSource` defined in this module's
-/// `#[cfg(test)] mod tests`.
 #[async_trait]
 pub trait BatchSource: Send + Sync {
-    /// Fetch the next batch, if one is available.
-    ///
-    /// Mirrors `Collector::next_batch` — `Ok(None)` means "no work
-    /// right now, come back later", which the runner handles by
-    /// sleeping for `poll_interval_ms`.
+    /// Fetch the next batch, if one is available. `Ok(None)` means "no
+    /// work right now" → sleep for `poll_interval_ms` and retry.
     async fn next_batch(&self) -> Result<Option<Batch>, anyhow::Error>;
     /// Acknowledge processing of the batch with the given sequence
-    /// number. Errors are treated as fatal.
+    /// number. Errors are fatal.
     async fn ack(&self, sequence: u64) -> Result<(), anyhow::Error>;
 }
 
-/// The top-level consumer loop.
+/// Top-level consumer loop.
 ///
-/// **M1-4 note**: the real `opendata_ingest::Collector` wire-up lands
-/// in M1-5 — this entrypoint will at that point construct a
-/// `CollectorSource { Collector }` from the env config and delegate to
-/// [`run_forever_with_source`]. For M1-4 the binary refuses to start
-/// with a clear error rather than silently looping against a stub
-/// source.
+/// Constructed with config + a source + a writer (both `Arc<dyn ...>` so
+/// the binary can ship production impls while tests swap in fakes). The
+/// cancel token unwinds the loop on SIGINT/SIGTERM.
 ///
 /// # Errors
-/// Returns `RunError::Collector` describing the pending wire-up. On
-/// graceful shutdown returns `Ok(())`.
-#[allow(dead_code)] // kept for the M1-5 wire-up; exercised via run_forever_with_source in tests
-pub async fn run_forever(cfg: ConsumerConfig, _cancel: CancellationToken) -> Result<(), RunError> {
-    Err(RunError::Collector(anyhow::anyhow!(
-        "run_forever: Collector wire-up lands in M1-5 (config was: endpoint={}, bucket={}, poll_ms={})",
-        cfg.s3_endpoint,
-        cfg.s3_bucket_ingest,
-        cfg.poll_interval_ms,
-    )))
+/// Propagates the first fatal error (Collector / Decode / Write) upward.
+/// Returns `Ok(())` on graceful cancel.
+pub async fn run_forever(
+    cfg: ConsumerConfig,
+    source: Arc<dyn BatchSource>,
+    writer: Arc<dyn EntryWriter>,
+    cancel: CancellationToken,
+) -> Result<(), RunError> {
+    let poll_interval = Duration::from_millis(cfg.poll_interval_ms);
+    run_forever_with_components(source.as_ref(), writer.as_ref(), poll_interval, cancel).await
 }
 
-/// Drive the consumer loop against an arbitrary [`BatchSource`].
-///
-/// Factored out so tests can drive the same code path without
-/// involving a real `Collector`.
+/// Drive the loop against arbitrary references — factored out so tests
+/// can avoid the `Arc<dyn>` wrapping.
 ///
 /// # Errors
-/// Propagates `RunError::Collector` from the source. `Ok(())` on
-/// graceful cancel.
-pub async fn run_forever_with_source<S: BatchSource>(
-    source: &S,
+/// Propagates the first fatal error upward; `Ok(())` on graceful cancel.
+pub async fn run_forever_with_components(
+    source: &(dyn BatchSource + '_),
+    writer: &(dyn EntryWriter + '_),
     poll_interval: Duration,
     cancel: CancellationToken,
 ) -> Result<(), RunError> {
@@ -119,34 +122,31 @@ pub async fn run_forever_with_source<S: BatchSource>(
             tracing::info!("consumer: cancellation observed, exiting loop");
             return Ok(());
         }
-        if let Some(seq) = run_one_iteration(source, poll_interval, cancel.clone()).await? {
+        if let Some(seq) = run_one_iteration(source, writer, poll_interval, cancel.clone()).await? {
             tracing::debug!(sequence = seq, "consumer: batch processed");
         }
-        // `None` means either cancelled mid-sleep or no work — either way
-        // the loop head will re-check the cancel token. No additional sleep.
     }
 }
 
 /// Run exactly one iteration of the consumer loop.
 ///
-/// - On `Ok(Some(sequence))`: a batch was fetched, processed, and acked.
-/// - On `Ok(None)`: either the queue was empty (we slept for
-///   `poll_interval`) or cancellation fired during the sleep.
-/// - On `Err(_)`: the source failed; the sequence is **not** acked so
-///   a retry re-reads the same batch.
+/// - `Ok(Some(sequence))` — a batch was fetched, every entry processed, and acked.
+/// - `Ok(None)` — empty queue (slept for `poll_interval`) or cancel mid-sleep.
+/// - `Err(_)` — the source, decode, or writer failed; the batch is NOT acked.
 ///
 /// # Errors
-/// Any error returned by the source — treated as fatal by
-/// `run_forever_with_source`.
-pub async fn run_one_iteration<S: BatchSource>(
-    source: &S,
+/// Any collector / decode / write error. Surfaces the sequence + index for
+/// debugging.
+pub async fn run_one_iteration(
+    source: &(dyn BatchSource + '_),
+    writer: &(dyn EntryWriter + '_),
     poll_interval: Duration,
     cancel: CancellationToken,
 ) -> Result<Option<u64>, RunError> {
     let next = source.next_batch().await.map_err(RunError::Collector)?;
     match next {
         Some(batch) => {
-            process_batch(&batch);
+            process_batch(writer, &batch).await?;
             source
                 .ack(batch.sequence)
                 .await
@@ -154,7 +154,6 @@ pub async fn run_one_iteration<S: BatchSource>(
             Ok(Some(batch.sequence))
         }
         None => {
-            // Sleep, but wake immediately on cancel so Ctrl-C is snappy.
             tokio::select! {
                 () = tokio::time::sleep(poll_interval) => Ok(None),
                 () = cancel.cancelled() => Ok(None),
@@ -163,53 +162,79 @@ pub async fn run_one_iteration<S: BatchSource>(
     }
 }
 
-/// Stub processor — M1-4 only logs the batch shape. S3 put, embed,
-/// vector upsert, and DDB write all land in later milestones
-/// (M1-5, M2-3, M2-4) per `PLAN.md` §3.5.
-fn process_batch(batch: &Batch) {
+/// Decode each entry in the batch and hand it to the writer. Fails loud
+/// on the first error — no partial acks.
+async fn process_batch(writer: &(dyn EntryWriter + '_), batch: &Batch) -> Result<(), RunError> {
+    let total = batch.entries.len();
+    let mut processed = 0usize;
+    for (index, bytes) in batch.entries.iter().enumerate() {
+        let (session_metadata, document_id, raw_bytes) =
+            EntryPayload::decode(bytes).map_err(|source| RunError::Decode {
+                sequence: batch.sequence,
+                index,
+                source,
+            })?;
+        let entry = Entry {
+            session_metadata,
+            document_id,
+            raw_bytes,
+            // PLAN §3.5 uses `session` vs `issue` as the leading S3-key
+            // segment. M1-5 handles sessions only (issues land in M4-2b
+            // + later). Hardcoded here to keep the Entry build path
+            // local; M2-3 will read the discriminator from the
+            // per-batch `IngestMetadata` payload.
+            source_type: "session".to_string(),
+        };
+        writer
+            .process_entry(&entry)
+            .await
+            .map_err(|source| RunError::Write {
+                sequence: batch.sequence,
+                index,
+                source,
+            })?;
+        processed += 1;
+    }
+
     tracing::info!(
         sequence = batch.sequence,
         location = %batch.location,
-        entries = batch.entries.len(),
-        "consumer: received batch (skeleton — no S3/DDB/embed yet)"
+        entries = total,
+        processed,
+        "consumer: batch processed ok"
     );
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
+    //! Shared test helpers — exposed at crate root via
+    //! `recall_consumer::__test_support` so integration tests in
+    //! `tests/` can reuse the same scripted source + fixture builders.
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
 
-    /// In-memory test `BatchSource` with scripted behavior.
+    /// Scripted in-memory `BatchSource` for unit + integration tests.
     ///
-    /// Holds a FIFO of `next_batch` responses. Each response is either
-    /// a batch to return, `None` (queue empty), or an injected error.
-    /// `ack` appends to a list of observed acks.
+    /// Holds a FIFO of `next_batch` responses. Each response is either a
+    /// batch to return, `None` (empty queue), or an injected error. `ack`
+    /// appends to an observed-acks list.
     #[derive(Default)]
-    struct ScriptedSource {
+    pub struct ScriptedSource {
         pending: StdMutex<std::collections::VecDeque<Step>>,
         acks: StdMutex<Vec<u64>>,
         next_calls: AtomicUsize,
     }
 
-    enum Step {
+    pub enum Step {
         Batch(Batch),
         None,
         Err(&'static str),
     }
 
-    fn make_batch(sequence: u64) -> Batch {
-        Batch {
-            entries: vec![Bytes::from_static(b"payload")],
-            sequence,
-            location: format!("batches/{sequence:04}"),
-        }
-    }
-
     impl ScriptedSource {
-        fn script(steps: Vec<Step>) -> Arc<Self> {
+        pub fn script(steps: Vec<Step>) -> Arc<Self> {
             Arc::new(Self {
                 pending: StdMutex::new(steps.into_iter().collect()),
                 acks: StdMutex::new(Vec::new()),
@@ -217,11 +242,11 @@ mod tests {
             })
         }
 
-        fn acks(&self) -> Vec<u64> {
+        pub fn acks(&self) -> Vec<u64> {
             self.acks.lock().expect("acks lock").clone()
         }
 
-        fn next_call_count(&self) -> usize {
+        pub fn next_call_count(&self) -> usize {
             self.next_calls.load(Ordering::SeqCst)
         }
     }
@@ -249,87 +274,276 @@ mod tests {
         }
     }
 
+    use recall_schema::SessionMetadata;
+
+    pub fn meta(session_id: &str, commits: &[&str]) -> SessionMetadata {
+        SessionMetadata {
+            session_id: session_id.into(),
+            schema_version: 1,
+            agent: "claude-code".into(),
+            model: "claude-opus-4-7".into(),
+            started_at: "2026-04-19T22:00:00Z".into(),
+            finished_at: Some("2026-04-19T23:00:00Z".into()),
+            commit_shas: commits.iter().map(|s| (*s).to_string()).collect(),
+            parent_session_id: None,
+            repo: "rodesai/pachyderm".into(),
+            branch: "main".into(),
+            tags: vec!["worker-3".into()],
+            ingested: false,
+        }
+    }
+
+    pub fn make_entry_bytes(session_id: &str, document_id: &str, raw: &[u8]) -> Bytes {
+        EntryPayload::encode(&meta(session_id, &["abc1234"]), document_id, raw)
+            .expect("encode entry")
+    }
+
+    pub fn make_batch(sequence: u64, entries: Vec<Bytes>) -> Batch {
+        Batch {
+            entries,
+            sequence,
+            location: format!("batches/{sequence:04}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::writer::MockWriter;
+
     #[tokio::test]
-    async fn should_process_and_ack_batches_in_sequence() {
+    async fn should_process_and_ack_single_entry_batch() {
         // given
-        let source = ScriptedSource::script(vec![
-            Step::Batch(make_batch(0)),
-            Step::Batch(make_batch(1)),
-            Step::Batch(make_batch(2)),
-        ]);
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            0,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"payload",
+            )],
+        ))]);
+        let writer = MockWriter::new();
         let cancel = CancellationToken::new();
 
         // when
-        let seq0 = run_one_iteration(&*source, Duration::from_millis(1), cancel.clone())
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
             .await
-            .expect("iter 0");
-        let seq1 = run_one_iteration(&*source, Duration::from_millis(1), cancel.clone())
-            .await
-            .expect("iter 1");
-        let seq2 = run_one_iteration(&*source, Duration::from_millis(1), cancel.clone())
-            .await
-            .expect("iter 2");
+            .expect("iter");
 
         // then
-        assert_eq!(seq0, Some(0));
-        assert_eq!(seq1, Some(1));
-        assert_eq!(seq2, Some(2));
-        assert_eq!(source.acks(), vec![0, 1, 2]);
+        assert_eq!(seq, Some(0));
+        assert_eq!(source.acks(), vec![0]);
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].did_s3 && calls[0].did_ddb);
     }
 
     #[tokio::test]
-    async fn should_break_gracefully_on_cancel() {
-        // given — queue is empty, so run_forever_with_source will enter the sleep branch
-        let source = ScriptedSource::script(vec![Step::None, Step::None, Step::None]);
+    async fn should_write_raw_to_s3_before_ddb_row() {
+        // given — the MockWriter records did_s3 / did_ddb flags as it
+        // advances through the pipeline. A DDB-fails run has did_s3
+        // true and did_ddb false, which proves S3 ran first.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            0,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"payload",
+            )],
+        ))]);
+        let writer = MockWriter::new().fail_ddb("01JSCF3W3RCXMSRKNPMQR4T5VF");
         let cancel = CancellationToken::new();
 
-        // when — cancel before the call; run_forever_with_source returns immediately
-        cancel.cancel();
-        let res = run_forever_with_source(&*source, Duration::from_secs(60), cancel.clone()).await;
+        // when
+        let err = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect_err("ddb fails");
 
         // then
-        assert!(matches!(res, Ok(())));
+        assert!(matches!(err, RunError::Write { .. }));
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 1, "one entry attempted");
+        assert!(calls[0].did_s3, "s3 must run first");
+        assert!(!calls[0].did_ddb, "ddb was configured to fail");
+        assert!(source.acks().is_empty(), "no ack when writer fails");
+    }
+
+    #[tokio::test]
+    async fn should_not_ack_when_s3_write_fails() {
+        // given
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            7,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"payload",
+            )],
+        ))]);
+        let writer = MockWriter::new().fail_s3("any");
+        let cancel = CancellationToken::new();
+
+        // when
+        let err = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect_err("s3 fails");
+
+        // then
+        match &err {
+            RunError::Write {
+                source: WriteError::S3 { .. },
+                ..
+            } => {}
+            other => panic!("expected Write(S3), got {other:?}"),
+        }
         assert!(source.acks().is_empty());
     }
 
     #[tokio::test]
-    async fn should_return_collector_error_and_not_ack_when_processing_fails() {
+    async fn should_not_ack_when_ddb_write_fails() {
         // given
-        let source = ScriptedSource::script(vec![Step::Err("boom")]);
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            3,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"payload",
+            )],
+        ))]);
+        let writer = MockWriter::new().fail_ddb("01JSCF3W3RCXMSRKNPMQR4T5VF");
         let cancel = CancellationToken::new();
 
         // when
-        let err = run_one_iteration(&*source, Duration::from_millis(1), cancel)
+        let err = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect_err("ddb fails");
+
+        // then
+        match &err {
+            RunError::Write {
+                source: WriteError::Ddb { .. },
+                ..
+            } => {}
+            other => panic!("expected Write(Ddb), got {other:?}"),
+        }
+        assert!(source.acks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_ack_only_after_all_entries_in_batch_processed() {
+        // given — two-entry batch, both succeed. The ack must land exactly
+        // once, after both entries have been written.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            12,
+            vec![
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"one"),
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc1", b"two"),
+            ],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect("iter");
+
+        // then
+        assert_eq!(seq, Some(12));
+        assert_eq!(source.acks(), vec![12]);
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.did_s3 && c.did_ddb));
+    }
+
+    #[tokio::test]
+    async fn should_handle_batch_with_multiple_entries_in_sequence() {
+        // given — ordering: entries processed in input order.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            99,
+            vec![
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5V1", "doc0", b"first"),
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5V2", "doc1", b"second"),
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5V3", "doc2", b"third"),
+            ],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect("iter");
+
+        // then
+        assert_eq!(seq, Some(99));
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].document_id, "doc0");
+        assert_eq!(calls[1].document_id, "doc1");
+        assert_eq!(calls[2].document_id, "doc2");
+        assert_eq!(&calls[0].raw_bytes[..], b"first");
+        assert_eq!(&calls[1].raw_bytes[..], b"second");
+        assert_eq!(&calls[2].raw_bytes[..], b"third");
+    }
+
+    #[tokio::test]
+    async fn should_break_gracefully_on_cancel() {
+        // given — queue is empty, cancel pre-fires.
+        let source = ScriptedSource::script(vec![Step::None, Step::None]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        // when
+        let res =
+            run_forever_with_components(&*source, &writer, Duration::from_secs(60), cancel).await;
+
+        // then
+        assert!(matches!(res, Ok(())));
+        assert!(writer.calls().is_empty());
+        assert!(source.acks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_return_collector_error_and_not_ack_when_fetch_fails() {
+        // given
+        let source = ScriptedSource::script(vec![Step::Err("upstream boom")]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let err = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
             .await
             .expect_err("collector error");
 
         // then
         match err {
-            RunError::Collector(e) => assert!(e.to_string().contains("boom"), "got: {e}"),
-            other @ RunError::Shutdown => panic!("expected Collector error, got {other:?}"),
+            RunError::Collector(e) => assert!(e.to_string().contains("upstream boom"), "got: {e}"),
+            other => panic!("expected Collector, got {other:?}"),
         }
-        assert!(
-            source.acks().is_empty(),
-            "ack must not fire when next_batch errored"
-        );
+        assert!(source.acks().is_empty());
+        assert!(writer.calls().is_empty());
     }
 
     #[tokio::test]
     async fn should_sleep_between_batches_when_next_batch_returns_none() {
-        // given — queue yields None (triggering the sleep branch)
+        // given — empty queue, finite poll interval.
         let source = ScriptedSource::script(vec![Step::None]);
+        let writer = MockWriter::new();
         let cancel = CancellationToken::new();
 
         // when
         let start = std::time::Instant::now();
-        let out = run_one_iteration(&*source, Duration::from_millis(50), cancel.clone())
+        let out = run_one_iteration(&*source, &writer, Duration::from_millis(50), cancel)
             .await
             .expect("iter");
         let elapsed = start.elapsed();
 
         // then
-        assert_eq!(out, None, "None-branch must return Ok(None)");
-        assert!(source.acks().is_empty(), "None-branch must not ack");
+        assert_eq!(out, None);
+        assert!(source.acks().is_empty());
         assert_eq!(source.next_call_count(), 1);
         assert!(
             elapsed >= Duration::from_millis(40),
@@ -339,8 +553,9 @@ mod tests {
 
     #[tokio::test]
     async fn should_wake_sleep_immediately_on_cancel() {
-        // given — empty queue, long poll interval, cancel fires after 10ms
+        // given — empty queue, long interval, cancel after 10ms.
         let source = ScriptedSource::script(vec![Step::None]);
+        let writer = MockWriter::new();
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         tokio::spawn(async move {
@@ -350,7 +565,7 @@ mod tests {
 
         // when
         let start = std::time::Instant::now();
-        let out = run_one_iteration(&*source, Duration::from_secs(60), cancel)
+        let out = run_one_iteration(&*source, &writer, Duration::from_secs(60), cancel)
             .await
             .expect("iter");
         let elapsed = start.elapsed();
@@ -365,20 +580,33 @@ mod tests {
 
     #[tokio::test]
     async fn should_run_forever_until_cancel_processes_available_batches() {
-        // given — source yields two batches then None; we cancel the loop after
-        // observing both acks.
+        // given — source yields two valid batches then None.
         let source = ScriptedSource::script(vec![
-            Step::Batch(make_batch(0)),
-            Step::Batch(make_batch(1)),
+            Step::Batch(make_batch(
+                0,
+                vec![make_entry_bytes(
+                    "01JSCF3W3RCXMSRKNPMQR4T5V1",
+                    "doc0",
+                    b"one",
+                )],
+            )),
+            Step::Batch(make_batch(
+                1,
+                vec![make_entry_bytes(
+                    "01JSCF3W3RCXMSRKNPMQR4T5V2",
+                    "doc1",
+                    b"two",
+                )],
+            )),
             Step::None,
         ]);
+        let writer = MockWriter::new();
         let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let source_clone: Arc<ScriptedSource> = source.clone();
 
         // when
+        let cancel_clone = cancel.clone();
+        let source_clone: Arc<ScriptedSource> = source.clone();
         tokio::spawn(async move {
-            // Poll until two acks have landed, then cancel.
             for _ in 0..50 {
                 if source_clone.acks().len() >= 2 {
                     cancel_clone.cancel();
@@ -388,10 +616,43 @@ mod tests {
             }
             cancel_clone.cancel();
         });
-        let res = run_forever_with_source(&*source, Duration::from_millis(20), cancel).await;
+        let res =
+            run_forever_with_components(&*source, &writer, Duration::from_millis(20), cancel).await;
 
         // then
         assert!(matches!(res, Ok(())));
         assert_eq!(source.acks(), vec![0, 1]);
+        assert_eq!(writer.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn should_surface_decode_error_when_entry_is_malformed() {
+        // given — entry is not valid JSON.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            42,
+            vec![Bytes::from_static(b"not valid json")],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let err = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect_err("decode fails");
+
+        // then
+        assert!(
+            matches!(
+                err,
+                RunError::Decode {
+                    sequence: 42,
+                    index: 0,
+                    ..
+                }
+            ),
+            "unexpected: {err:?}"
+        );
+        assert!(source.acks().is_empty());
+        assert!(writer.calls().is_empty());
     }
 }

@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSCF3W3RCXMSRKNPMQR4T5VF",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-19T23:26:02Z",
+  "commit_shas": [
+    "6e223ed6e0f059c6034665f5080d6b90c3338557",
+    "1ab9c53a0a57ad1bf804961aed056128e70363de"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/consumer-s3-ddb",
+  "tags": [
+    "worker-3",
+    "m1-5"
+  ],
+  "ingested": false
+}

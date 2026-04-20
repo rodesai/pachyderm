@@ -59,4 +59,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 opendata-ingest = { git = "https://github.com/opendata-oss/opendata.git", branch = "main" }
 opendata-common = { git = "https://github.com/opendata-oss/opendata.git", branch = "main" }
 prost = "0.13"
+# AWS SDK clients used by the Consumer (M1-5) to talk to MinIO (S3-compatible)
+# and DynamoDB Local over custom endpoints. Phase 1 scope: these talk only to
+# compose-local services — no cloud creds, no AWS account. See `PLAN.md` §5.1.
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1"
+aws-sdk-dynamodb = "1"
 

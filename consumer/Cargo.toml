@@ -28,11 +28,23 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
-# `opendata-ingest` is deliberately NOT wired in this milestone — see
-# `src/runner.rs` doc-comment. The `BatchSource` trait seam holds a local
-# `Batch` shape; the concrete `CollectorSource` that wraps
-# `opendata_ingest::Collector` lands alongside M1-5 when the consumer
-# starts actually writing raw payloads to MinIO.
+# M1-5: real `BatchSource` impl wraps `opendata_ingest::Collector`. The
+# `opendata-common` dep supplies `ObjectStoreConfig::Aws` needed to
+# construct upstream's `CollectorConfig` against MinIO.
+opendata-ingest = { workspace = true }
+opendata-common = { workspace = true }
+# Present so the prost-encoded queue `Metadata.payload` (shape matches
+# M1-3b's ingest side) can be decoded when M2-3 wires per-entry metadata
+# through. For M1-5 entries carry their session-metadata JSON inline so the
+# vertical slice (S3 put + DDB put_item) can land without coupling to the
+# still-in-flight M1-3b proto contract.
+prost = { workspace = true }
+# AWS SDK clients — talk to MinIO (S3-compatible) + DynamoDB Local in the
+# Phase-1 compose stack. Endpoint URLs are injected via env; no cloud creds.
+aws-config = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+aws-sdk-dynamodb = { workspace = true }
+recall-schema = { path = "../crates/recall-schema" }
 
 [dev-dependencies]
 tokio = { workspace = true }
