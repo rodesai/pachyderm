@@ -1,0 +1,18 @@
+{
+  "session_id": "01JSG7W2DMB6SKNPMQRXY7WGF1",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T07:06:33Z",
+  "commit_shas": [
+    "c94bb523686f0b39011a95563f213c28f77c28d2",
+    "b424e13fcdd2276a261fe6f9809b48c5767dfde4"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/ingestion-issues-real",
+  "tags": [
+    "worker-2",
+    "m4-2b"
+  ],
+  "ingested": false
+}

@@ -293,11 +293,12 @@ async fn should_return_500_when_ingestor_fails() {
     );
 }
 
-// ----- POST /v1/issues (M4-2a) -----
+// ----- POST /v1/issues (M4-2b) -----
 //
-// The /v1/issues endpoint is intentionally left as a 501 stub for M1-3;
-// M4-2b flips it to `Ingestor::ingest` using the same `IngestorState`
-// plumbing that lands here.
+// M4-2a landed the endpoint skeleton + typed request + 501 stub. M4-2b
+// flipped the handler to real wiring through `RecallIngestor::ingest_issue`;
+// the tests below assert the 202 success path, the 400 validation paths
+// (unchanged from M4-2a), and the 500 backend-failure path.
 
 #[tokio::test]
 async fn should_return_401_on_issues_without_auth() {
@@ -330,9 +331,12 @@ async fn should_return_401_on_issues_with_wrong_secret() {
 }
 
 #[tokio::test]
-async fn should_return_501_on_issues_stub_with_valid_payload() {
-    // given
-    let server = server();
+async fn should_return_202_on_issues_with_valid_payload() {
+    // given: a server backed by a MockIngestor we can inspect post-call
+    let auth = AuthState::new("test-secret");
+    let mock = Arc::new(MockIngestor::new());
+    let state = IngestorState::new(auth, mock.clone(), "rodesai/pachyderm");
+    let server = server_with_state(state);
 
     // when
     let response = server
@@ -342,11 +346,25 @@ async fn should_return_501_on_issues_stub_with_valid_payload() {
         .await;
 
     // then
-    response.assert_status(axum::http::StatusCode::NOT_IMPLEMENTED);
-    response.assert_json(&json!({
-        "status": "not_implemented",
-        "task": "M4-2b",
-    }));
+    response.assert_status(axum::http::StatusCode::ACCEPTED);
+    let parsed: Value = response.json();
+    assert_eq!(parsed["status"], "accepted");
+    assert_eq!(parsed["repo"], "owner/name");
+    assert_eq!(parsed["issue_number"], 1);
+    let doc_id = parsed["document_id"]
+        .as_str()
+        .expect("document_id is a string");
+    assert_eq!(doc_id.len(), 26, "document_id should be a ULID");
+
+    // and: the mock recorded exactly one issue call with the expected shape
+    let calls = mock.issue_calls();
+    assert_eq!(calls.len(), 1, "exactly one issue call expected");
+    assert_eq!(calls[0].1.repo, "owner/name");
+    assert_eq!(calls[0].1.issue_number, 1);
+    assert!(
+        calls[0].1.ingestion_time_ms > 0,
+        "ingestion_time_ms should be a real timestamp"
+    );
 }
 
 #[tokio::test]
@@ -469,8 +487,8 @@ async fn should_accept_optional_closed_at_as_null() {
         .json(&payload)
         .await;
 
-    // then: validation passes → stub 501
-    response.assert_status(axum::http::StatusCode::NOT_IMPLEMENTED);
+    // then: validation passes → 202 Accepted
+    response.assert_status(axum::http::StatusCode::ACCEPTED);
 }
 
 #[tokio::test]
@@ -496,6 +514,104 @@ async fn should_accept_empty_labels_and_assignees_via_serde_default() {
         .json(&payload)
         .await;
 
-    // then: validation passes → stub 501
-    response.assert_status(axum::http::StatusCode::NOT_IMPLEMENTED);
+    // then: validation passes → 202 Accepted
+    response.assert_status(axum::http::StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn should_return_500_when_issues_ingestor_fails() {
+    // given: mock configured to fail on `ingest_issue` (session path unaffected)
+    let auth = AuthState::new("test-secret");
+    let mock = Arc::new(MockIngestor::new().fail_issues_with("issue backend blew up"));
+    let state = IngestorState::new(auth, mock, "rodesai/pachyderm");
+    let server = server_with_state(state);
+
+    // when
+    let response = server
+        .post("/v1/issues")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&valid_issue_payload())
+        .await;
+
+    // then: 500 with generic body; the internal detail must NOT leak.
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let parsed: Value = response.json();
+    assert_eq!(parsed["error"], "ingest_failed");
+    assert!(
+        !parsed.to_string().contains("issue backend blew up"),
+        "internal error string must not leak: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn should_store_normalized_issue_json_in_ingestor_call() {
+    // given: mock we can inspect post-call + payload with extra unknown keys
+    // that must NOT appear in the stored bytes (the handler re-serializes
+    // through the typed struct, which drops unknown fields).
+    let auth = AuthState::new("test-secret");
+    let mock = Arc::new(MockIngestor::new());
+    let state = IngestorState::new(auth, mock.clone(), "rodesai/pachyderm");
+    let server = server_with_state(state);
+
+    let mut payload = valid_issue_payload();
+    // Add an unknown field — serde deserialization ignores it, and since we
+    // re-serialize from the typed struct the stored JSON must NOT contain it.
+    payload["unknown_extra_field"] = json!("should be dropped");
+
+    // when
+    let response = server
+        .post("/v1/issues")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&payload)
+        .await;
+
+    // then: 202 and the stored bytes parse to the same shape as the client sent
+    response.assert_status(axum::http::StatusCode::ACCEPTED);
+    let calls = mock.issue_calls();
+    assert_eq!(calls.len(), 1);
+    let stored: Value =
+        serde_json::from_slice(&calls[0].0).expect("stored bytes must be valid JSON");
+
+    assert_eq!(stored["issue_number"], 1);
+    assert_eq!(stored["repo"], "owner/name");
+    assert_eq!(stored["title"], "hello");
+    assert_eq!(stored["state"], "open");
+    assert_eq!(stored["author"], "alice");
+    assert_eq!(stored["created_at"], "2026-04-19T00:00:00Z");
+    assert_eq!(stored["updated_at"], "2026-04-19T00:00:00Z");
+    assert_eq!(stored["dedupe_key"], "owner/name#1@2026-04-19T00:00:00Z");
+    assert_eq!(stored["html_url"], "https://github.com/owner/name/issues/1");
+    // The unknown field must NOT round-trip through the handler.
+    assert!(
+        stored.get("unknown_extra_field").is_none(),
+        "unknown fields must be dropped by the handler: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn should_include_document_id_in_202_response() {
+    // given
+    let server = server();
+
+    // when
+    let response = server
+        .post("/v1/issues")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&valid_issue_payload())
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::ACCEPTED);
+    let parsed: Value = response.json();
+    let doc_id = parsed["document_id"]
+        .as_str()
+        .expect("document_id is a string");
+    assert_eq!(doc_id.len(), 26, "document_id should be a 26-char ULID");
+    // Crockford Base32 alphabet excludes I, L, O, U.
+    for c in doc_id.chars() {
+        assert!(
+            !matches!(c, 'I' | 'L' | 'O' | 'U' | 'i' | 'l' | 'o' | 'u'),
+            "document_id {doc_id:?} contains forbidden Crockford char {c:?}"
+        );
+    }
 }

@@ -8,6 +8,7 @@ use tower_http::trace::TraceLayer;
 
 pub mod auth;
 pub mod ingestor;
+pub mod issues;
 pub mod opendata_ingestor;
 pub mod routes;
 pub mod sessions;
@@ -71,7 +72,7 @@ pub fn router_with_state(state: IngestorState) -> Router {
             "/v1/sessions",
             post(sessions::ingest_session).layer(DefaultBodyLimit::max(AXUM_BODY_LIMIT)),
         )
-        .route("/v1/issues", post(routes::issues_stub))
+        .route("/v1/issues", post(issues::post_issues))
         .route_layer(middleware::from_fn_with_state(auth, auth::require_bearer))
         .with_state(state);
 

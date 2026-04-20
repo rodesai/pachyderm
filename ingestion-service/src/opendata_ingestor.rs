@@ -30,7 +30,7 @@ use bytes::Bytes;
 use ingest::{Ingestor, IngestorConfig};
 use prost::Message;
 
-use crate::ingestor::{IngestError, RecallIngestor, SessionMetadata};
+use crate::ingestor::{IngestError, IssueMetadata, RecallIngestor, SessionMetadata};
 
 /// Prost-encoded wire form of [`SessionMetadata`].
 ///
@@ -65,6 +65,29 @@ impl From<&SessionMetadata> for SessionIngestMetadata {
             ingestion_time_ms,
         }
     }
+}
+
+/// Prost-encoded wire form for issue metadata. Tags 1..5 are intentionally
+/// parallel to [`SessionIngestMetadata`]: consumers that only care about
+/// `type` (tag 1), `repo` (tag 2), or `document_id` (tag 4) can share a
+/// single decode path, while `source_id` (tag 3) carries the shape-specific
+/// key each payload type uses (`<repo>#<issue_number>` for issues, the
+/// session ULID for sessions). We pick a parallel prost message rather than
+/// reusing `SessionIngestMetadata` so the `type` discriminant is fixed by
+/// the struct definition (always `"issue"` here) and cannot be mislabeled
+/// by a caller.
+#[derive(Clone, PartialEq, Message)]
+struct IssueIngestMetadata {
+    #[prost(string, tag = "1")]
+    r#type: String,
+    #[prost(string, tag = "2")]
+    repo: String,
+    #[prost(string, tag = "3")]
+    source_id: String,
+    #[prost(string, tag = "4")]
+    document_id: String,
+    #[prost(uint64, tag = "5")]
+    ingestion_time_ms: u64,
 }
 
 /// Production `RecallIngestor` backed by [`opendata_ingest::Ingestor`].
@@ -145,6 +168,40 @@ impl RecallIngestor for OpendataIngestor {
         // stable id. The caller-provided `document_id` IS the id the
         // consumer will read back from the prost metadata, so echo it.
         Ok(metadata.document_id)
+    }
+
+    async fn ingest_issue(
+        &self,
+        issue_json: Bytes,
+        metadata: IssueMetadata,
+    ) -> Result<String, IngestError> {
+        // Unlike sessions (where the client supplies a session-level ULID),
+        // the issue-poller producer never carries a per-document id on the
+        // wire — we mint one here so the consumer has a stable key.
+        let document_id = recall_schema::new_ulid();
+        let source_id = format!("{}#{}", metadata.repo, metadata.issue_number);
+        let proto = IssueIngestMetadata {
+            r#type: "issue".into(),
+            repo: metadata.repo.clone(),
+            source_id,
+            document_id: document_id.clone(),
+            ingestion_time_ms: metadata.ingestion_time_ms,
+        };
+        let mut buf = Vec::with_capacity(proto.encoded_len());
+        proto
+            .encode(&mut buf)
+            .map_err(|e| IngestError::Backend(format!("prost encode: {e}")))?;
+        let metadata_bytes = Bytes::from(buf);
+
+        // One normalized issue JSON document per call — the upstream
+        // ingestor batches these into the same data path as sessions; the
+        // consumer will demux by the `type` tag.
+        self.inner
+            .ingest(vec![issue_json], metadata_bytes)
+            .await
+            .map_err(|e| IngestError::Backend(format!("{e}")))?;
+
+        Ok(document_id)
     }
 }
 

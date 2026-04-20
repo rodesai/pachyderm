@@ -17,7 +17,7 @@
 //! `query_service::types::ContextRequest::validate`.
 
 use bytes::Bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -30,7 +30,12 @@ const REPO_PATTERN: &str = "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$";
 
 /// Inbound `POST /v1/issues` body. Field set and semantics mirror the
 /// canonical shape in `PLAN.md` section 3.3.
-#[derive(Debug, Deserialize)]
+///
+/// `Serialize` is implemented so the handler can re-emit the typed struct
+/// as canonical JSON before handing it to the ingestor — that's the form
+/// the consumer reads back, with only the documented fields and no stray
+/// extras that may have been on the wire.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct IssueIngestRequest {
     pub issue_number: u64,
     /// `owner/name` slug. Validated against [`REPO_PATTERN`].
@@ -64,7 +69,7 @@ pub struct IssueIngestRequest {
 /// Mirrors the GitHub `state` field for issues. Restricted to the two values
 /// GH actually returns on issues today (PRs have more; PRs are filtered out
 /// upstream in the poller and never reach this endpoint).
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum IssueState {
     Open,
