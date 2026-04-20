@@ -1,0 +1,14 @@
+{
+  "session_id": "01JSK9REVARKPRMQPRDBVNPF6B",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T12:30:00Z",
+  "finished_at": "2026-04-20T12:55:00Z",
+  "commit_shas": [],
+  "parent_session_id": null,
+  "repo": "rodesai/pachyderm",
+  "branch": "main",
+  "tags": ["reviewer", "phase-1", "tick-019", "exit-gate"],
+  "ingested": false
+}

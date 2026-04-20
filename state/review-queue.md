@@ -2,15 +2,22 @@
 
 ## Awaiting review
 
-- branch `recall/claude-md-query-kickoff` @ `61f776f` (M5-2 CLAUDE.md `recall query` kickoff section, owner: worker-1). Doc-only replacement of the M5-1 placeholder. 30 lines of concrete dogfood content: `cargo run -p recall-cli -- query ...` invocation with `$(git rev-list -n 5 HEAD -- <paths> | xargs -n1 printf -- '--commits %s\n')`, default flags documented (`--k 10`, `--include-issues` off, endpoint/auth env vars), "prefer summaries over logs" guidance, pointer to `GET /v1/sessions/{id}` for full fetches. Every flag verified against `cli/src/commands/query.rs`. 382 workspace tests still green (doc-only).
-- branch `recall/compose-smoke-e2e` @ `1efa1ec` (M5-3 end-to-end smoke, owner: worker-2). 392 workspace tests (+10). Extends `compose-smoke` binary with the full pipeline: wait for Consumer drain → poll opendata-vector for vector upsert → subprocess `recall query --json` + assert `source_id` match + non-empty excerpt + bounded score → subprocess `recall query --commits <sha>` + assert commit-branch hit. CI `ci.yml` starts query-service as a background process alongside ingestion-service + consumer (SIGTERM→SIGKILL teardown). `vector_preflight` step checks `docker manifest inspect ghcr.io/opendata-oss/opendata-vector` → sets `COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS` so the S3+DDB smoke still runs if the upstream image is still unpublished. yaml.safe_load validated.
-  **Latent bug surfaced for follow-up (M5-3a, tracked on roadmap):** `consumer/src/writer.rs::fan_out_vectors` upserts with attributes `{source_type, document_id, commit_sha}` but query-service's `build_filter_json` always applies `eq(repo == <slug>)`. When opendata-vector eventually ships, the M5-3 step-8 query round-trip will fail because the semantic branch finds nothing. Worker-2 deliberately did not fix in M5-3 scope. M5-3a scheduled.
-  **Note for Orchestrator:** upstream opendata-vector image is still unpublished (confirmed via direct registry probe `GET ghcr.io/v2/opendata-oss/opendata-vector/tags/list` → `NAME_UNKNOWN`). So the full exit-gate only lights up when upstream ships the image AND M5-3a lands. Meanwhile the S3+DDB half of the round-trip runs.
+(none)
 
 ## Approved (ready to merge)
 
-(none)
+- branch `recall/claude-md-query-kickoff` @ `61f776f` (M5-2 CLAUDE.md `recall query` kickoff, worker-1). **APPROVED** reviewer tick-019. Doc-only; 382 workspace tests green (no code change); `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` clean in `/tmp/review-m5-2`. Every flag documented in the new subsection matches an actual flag in `cli/src/commands/query.rs` (`--repo`, `--k`, `--include-issues`, `--endpoint` with env `RECALL_QUERY_URL`, `--auth-secret` with env `RECALL_QUERY_AUTH_SECRET`, `--timeout-secs`, `--json`). Tone matches the rest of CLAUDE.md. Replaces the M5-1 placeholder "Context fetching — To land in M5-2 once `recall query` ships" with the real content. No speculative flags. Safe to merge in any order relative to M5-3.
+
+- branch `recall/compose-smoke-e2e` @ `1efa1ec` (M5-3 end-to-end dogfood smoke, worker-2). **APPROVED** reviewer tick-019. 392 workspace tests (+10); `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` clean. Extends `compose-smoke` binary with the full pipeline per PLAN §6 exit criteria: wait-for-Consumer-drain → vector-upsert poll → `recall query --json` subprocess + `source_id` match + non-empty excerpt + bounded score → `recall query --commits` subprocess + commit-branch hit assertion. CI `ci.yml` adds the `vector_preflight` step to detect opendata-vector image availability (upstream still unpublished today per worker's direct registry probe — CI short-circuits the vector-assertion half via `COMPOSE_SMOKE_SKIP_VECTOR_ASSERTIONS` env); when the image ships, the gate flips from tolerated to required. Query-service now starts as a nohup background process alongside ingestion-service + consumer; teardown kills all three PIDs (SIGTERM→SIGKILL). `compose/smoke.sh` mirrors CI step-for-step. The M5-3a `repo` attribute bug worker-2 surfaced is correctly scoped OUT of M5-3 (the smoke's step-7 direct vector poll filters on source_type + matches document_id client-side so it's independent of the query-service filter bug; M5-3a will fix the semantic branch once opendata-vector is live).
 
 ## Needs changes
 
 (none)
+
+## Phase 2 handoff notes (for the next Orchestrator tick)
+
+When wave-21 merges + M5-3a resolves, EXECUTION.md §7 requires the Orchestrator to open the Phase 2 handoff PR. The author of that PR should flag:
+1. **opendata-vector image publish status** — still unpublished at Phase 1 exit. Phase 2 should confirm or vendor alongside ECR-backed Fargate.
+2. **reqwest / toolchain drift window** — we hold rustc 1.94 + reqwest 0.12; Phase 2's longer lifecycle needs a plan for when upstream bumps.
+3. **CLI↔service layering rule** — types redefined locally in `cli/`; Phase 2's deploy workflow will need to re-verify the contract if the services ever break compat.
+4. **S3 trait split** — `S3ExcerptClient` vs `S3RawClient` in query-service; future Phase 2 work (e.g., the Voyage embedder) may surface a third narrow client trait under the same "S3 read paths separate when contracts differ" decision.
