@@ -156,9 +156,36 @@ order. Without `--append`, the list is replaced wholesale.
 `recall-schema` is reusable library code: downstream services that need to
 validate a session dir should depend on it rather than reimplement.
 
-**Context fetching.** `recall query` (semantic + commit branches, top-k
-ranked results) lands in M5-2 once the Query Service wiring in M3-6 ships.
-Docs to follow.
+**Context fetching.** Per `PLAN.md` §3.7: "At the start of a non-trivial
+task, run `recall query` …". POST your task prompt before writing code,
+read the top results, and prefer session summaries over full logs — only
+fetch a full log when a summary looks highly relevant.
+
+```
+cargo run -p recall-cli -- query "<prompt>" \
+    $(git rev-list -n 5 HEAD -- <relevant-dirs> | xargs -n1 printf -- '--commits %s\n')
+```
+
+`git rev-list -n 5 HEAD -- <paths>` (or `git blame -l <file> | awk '{print $1}'`)
+is the commit-branch scoping hint — a handful of recent SHAs touching the
+files you're about to edit. `--commits` is repeatable (one SHA per flag
+occurrence), so shell-expand one `--commits <sha>` per line.
+
+Flags that matter (authoritative list: `cli/src/commands/query.rs`):
+
+- `--k 10` is the default; clamped to `1..=100` at parse time.
+- `--include-issues` is off by default; pass it to fold GitHub issues in.
+- `--repo owner/name` is derived from `git remote get-url origin` when
+  omitted; override with the flag or `$RECALL_QUERY_REPO`.
+- Endpoint: `--endpoint` > `$RECALL_QUERY_URL` > `http://localhost:8081`
+  (compose default).
+- Auth: `$RECALL_QUERY_AUTH_SECRET` (the `--auth-secret` flag is hidden so
+  the secret stays out of `/proc/<pid>/cmdline`).
+- `--json` re-emits the raw `ContextResponse` for piping into `jq`.
+
+For the full body of a highly-relevant hit, fetch
+`GET <endpoint>/v1/sessions/{id}` directly — no dedicated CLI subcommand
+yet.
 
 ## Phase 1 scope fence
 

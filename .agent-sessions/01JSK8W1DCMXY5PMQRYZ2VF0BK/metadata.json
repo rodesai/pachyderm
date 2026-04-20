@@ -1,0 +1,19 @@
+{
+  "session_id": "01JSK8W1DCMXY5PMQRYZ2VF0BK",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T12:38:55Z",
+  "commit_shas": [
+    "92880a7097fa97d5fe8faaf6d6b96a7570c4133f",
+    "6f67fc612c7448adfed2693897463f42b08d6732"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/claude-md-query-kickoff",
+  "tags": [
+    "worker-1",
+    "phase-1",
+    "m5-2"
+  ],
+  "ingested": false
+}
