@@ -245,3 +245,24 @@ choice in M3-5 (kept as one trait because all three methods are the
 same `Result<Option<Detail>, DdbError>` read-shape against a single DDB
 connection, only the lookup key varies — the opposite end of this
 spectrum).
+
+## 2026-04-20: Phase 1 ships; Phase 2 loop starts against EXECUTION-PHASE-2.md
+**Context:** Phase 1's compose-only milestones (M0–M5 + follow-ups)
+are all `[x]` on `main` @ `c88cb3e`. Workspace: 40 tasks shipped, 394
+tests green, clippy + fmt clean end-to-end. `EXECUTION-PHASE-2.md`
+drafted by worker-1 (H0) with the D0–D4 roadmap from PLAN.md §6.
+Per EXECUTION.md §6–§7, the Phase 1 loop terminates here.
+**Decision:** This repo's `/loop` automation switches authorities:
+Phase 1's loop (driven by `EXECUTION.md`) stops firing
+ScheduleWakeup. A human starts a fresh `/loop` runner with
+`EXECUTION-PHASE-2.md` as the prompt target when ready. The Phase-1
+`.agent-sessions/` corpus is left untouched on disk — it becomes
+Phase 2's first ingest once the deployed ingestion path lights up
+(per EXECUTION.md §7 bullet 3).
+**Consequences:** (1) No new Phase-1 worker assignments. (2) Bug-fix
+PRs against Phase-1 artifacts still land via the Phase 2 loop once
+it's live. (3) Two ambiguities worker-1 flagged in H0 should become
+`state/decisions.md` entries in Phase 2's first Orchestrator tick
+before D1 is assigned: (a) deploy-watching mechanism (gh run list vs
+webhook vs poll); (b) `workflow_dispatch`-on-older-SHA semantics
+(re-run against historical tree, or current tree with older image).
