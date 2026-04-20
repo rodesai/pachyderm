@@ -163,3 +163,50 @@ workers read a consistent fence and this decision becomes the
 confirmed-by-convention baseline. (3) Phase-2 scope stays untouched —
 Phase 2's roadmap (D0–D4) is still the place that provisions real
 AWS resources and is covered by `EXECUTION-PHASE-2.md` when written.
+
+## 2026-04-20: Roll a thin HTTP client when upstream's Rust lib is too heavy
+**Context:** M2-3 (`recall/consumer-embed-vector`, worker-3) needed a
+vector-DB client. Upstream `opendata-vector` publishes an axum server
+with a documented JSON wire contract (`JsonWriteRequest` in
+`vector/src/server/request.rs`) and, separately, a lib-level
+`VectorDb` type — but the lib pulls in SlateDB and the full storage
+stack. Pulling `opendata-vector` as a path/git dep into Consumer would
+drag SlateDB, a local KV engine, and every one of its transitive deps
+into the consumer binary purely to make RPC calls. The worker chose
+to roll a thin `reqwest`-based `HttpVectorClient` (≈250 LOC) behind a
+`VectorClient` trait seam, matching the upstream HTTP contract exactly
+(camelCase `upsertVectors`, `application/protobuf+json` content-type
+to satisfy upstream's body sniffer). The same pattern will recur as
+we wire the Query Service against `opendata-vector`'s read API, the
+consumer against additional upstream services in Phase 2, and any
+analogous future upstream.
+**Decision:** When an upstream publishes a thick Rust lib AND a
+stable HTTP contract, the default is to **roll a thin reqwest client
+behind a local trait seam**, not to depend on the upstream lib. Three
+preconditions make this right: (1) the upstream's HTTP contract is
+documented in its source (typed request/response structs, explicit
+content-type rules) rather than being a narrative spec; (2) the lib
+is "thick" — pulls additional transitive deps we do not otherwise
+need (storage engines, async frameworks other than tokio, full server
+stacks); (3) the callsite consumes a narrow slice of the surface (one
+or two verbs). When all three hold, a thin client is the right
+tradeoff: smaller consumer binary, faster builds, decoupled upgrade
+path. Cite upstream's request/response source files in the client
+module docs so Reviewers can confirm the wire shape without
+spelunking. Tests must lock in: (a) camelCase vs snake_case
+serialization, (b) content-type header choices, (c) URL path
+construction, (d) empty-batch short-circuit, (e) HTTP-error
+propagation. Mock impls alongside real impls so the broader pipeline
+stays unit-testable.
+**Consequences:** (1) M2-3's `HttpVectorClient` pattern is the
+template for future M3 query-vector wiring and any analogous
+upstream. (2) If upstream ever breaks its HTTP contract in a patch
+release, the blast radius is localized to the thin client + its
+tests — caught via the compose-roundtrip smoke (M1-7 / M2-6) rather
+than a live prod incident. (3) If upstream later publishes a
+dedicated client crate (no SlateDB bleed), we can swap behind the
+trait seam in a focused PR; the seam is the migration unit. (4)
+Thin-client PRs should not be used to dodge an otherwise-legitimate
+path dep — the "thick lib" precondition is load-bearing. If an
+upstream publishes a lean lib (e.g. `opendata-ingest` at M1-3),
+depend on it; don't roll parallel infrastructure for novelty's sake.
