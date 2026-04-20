@@ -28,21 +28,21 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M1-4 Consumer skeleton: `Collector::next_batch` loop + BatchSource trait seam (§3.5) (owner: worker-3, branch: recall/consumer-skeleton, merged 2026-04-19 @ dcb5ce8)
 - [x] M1-5 Consumer: raw → MinIO `recall-raw`, minimal `recall_sessions` DDB row (§3.5) (owner: worker-3, branch: recall/consumer-s3-ddb, merged 2026-04-20 @ e33c6f8)
 - [x] M1-6 `recall push` subcommand (§3.7) (owner: worker-1, branch: recall/cli-push, merged 2026-04-20 @ 4281f39)
-- [R] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) [depends: M1-5, M1-6] (owner: worker-3, branch: recall/compose-integration-test)
+- [x] M1-7 Compose integration test: `recall push` round-trip to DDB row (§5.3) (owner: worker-3, branch: recall/compose-integration-test, merged 2026-04-20 @ 69391d9)
 
 ## M2 — Embeddings + vector + commit GSI
 - [x] M2-1 `Embedder` trait + `MockEmbedder` (deterministic hash-based) (§3.5) (owner: worker-2, branch: recall/embedder-mock, merged 2026-04-19 @ 539d585, Orchestrator rebased onto recall_common::Chunk)
 - [x] M2-2 Token-aware chunker + recall-common shared types (§3.5) (owner: worker-3, branch: recall/chunker, merged 2026-04-19 @ 9afb72d)
 - [x] M2-3 Consumer wires embedder + opendata-vector upsert (§3.5) (owner: worker-3, branch: recall/consumer-embed-vector, merged 2026-04-20 @ a8836b1)
 - [x] M2-4 `commit_to_sessions` GSI + per-commit DDB fan-out (§3.5) (owner: worker-2, branch: recall/consumer-commit-gsi, merged 2026-04-20 @ aab9623)
-- [R] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5] (owner: worker-2, branch: recall/consumer-exactly-once)
+- [x] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) (owner: worker-2, branch: recall/consumer-exactly-once, merged 2026-04-20 @ 7935e4f)
 
 ## M3 — Query Service + `recall query`
 - [x] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) (owner: worker-2, branch: recall/query-service-skeleton, merged 2026-04-19 @ 500104d)
 - [x] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) (owner: worker-1, branch: recall/query-semantic-branch, merged 2026-04-20 @ 633c78f)
-- [R] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) [depends: M3-1, M2-4] (owner: worker-1, branch: recall/query-commit-branch)
-- [ ] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3]
-- [ ] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) [depends: M3-1, M1-5]
+- [x] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) (owner: worker-1, branch: recall/query-commit-branch, merged 2026-04-20 @ f72d2be)
+- [>] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3] (owner: worker-1, branch: recall/query-merge-rerank)
+- [>] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) [depends: M3-1, M1-5] (owner: worker-2, branch: recall/query-secondary-endpoints)
 - [ ] M3-6 `recall query` CLI (§3.7) [depends: M3-4]
 
 ## M4 — GitHub issue poller
