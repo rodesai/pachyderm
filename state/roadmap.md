@@ -43,7 +43,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) (owner: worker-1, branch: recall/query-commit-branch, merged 2026-04-20 @ f72d2be)
 - [x] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) (owner: worker-1, branch: recall/query-merge-rerank, merged 2026-04-20 @ 7039ccf)
 - [x] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) (owner: worker-2, branch: recall/query-secondary-endpoints, merged 2026-04-20 @ 49c80fc)
-- [R] M3-6 `recall query` CLI (§3.7) [depends: M3-4] (owner: worker-1, branch: recall/cli-query)
+- [x] M3-6 `recall query` CLI (§3.7) (owner: worker-1, branch: recall/cli-query, merged 2026-04-20 @ 5d5f508)
 
 ## M4 — GitHub issue poller
 - [x] M4-1 Poller binary: `gh api /repos/{owner}/{repo}/issues` with `since` watermark (§3.3) (owner: worker-3, branch: recall/issue-poller, merged 2026-04-19 @ 907da1f)
@@ -56,8 +56,8 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) (owner: worker-1, branch: recall/claude-md-session-workflow, merged 2026-04-19 @ 82e82a6)
 - [x] M5-1a `recall init --session <ulid>` flag (owner: worker-2, branch: recall/cli-init-session-flag, merged 2026-04-19 @ 66f1ad6)
 - [x] M5-1b `recall link-commits --all-on-branch` + CLAUDE.md touch-up (owner: worker-1, branch: recall/cli-link-commits-all-on-branch, merged 2026-04-19 @ eded923)
-- [ ] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6]
-- [ ] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6]
+- [>] M5-2 `CLAUDE.md` additions: `recall query` in session kickoff (§3.7) [depends: M3-6] (owner: worker-1, branch: recall/claude-md-query-kickoff)
+- [>] M5-3 End-to-end dogfood smoke test: compose up → init/log/push/query round-trip (§5, §6) [depends: M1-7, M3-6] (owner: worker-2, branch: recall/compose-smoke-e2e)
 
 ## Phase 1 exit gate
 - [ ] All M0–M5 above show `[x]`; `review-queue.md` and `blocked.md` are empty.
