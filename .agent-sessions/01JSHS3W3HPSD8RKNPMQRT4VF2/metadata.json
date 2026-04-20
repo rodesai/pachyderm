@@ -1,0 +1,17 @@
+{
+  "session_id": "01JSHS3W3HPSD8RKNPMQRT4VF2",
+  "schema_version": 1,
+  "agent": "claude-code",
+  "model": "claude-opus-4-7",
+  "started_at": "2026-04-20T08:10:48Z",
+  "commit_shas": [
+    "b827d97f05f8900579a9b109fa13082e940c2bdf"
+  ],
+  "repo": "rodesai/pachyderm",
+  "branch": "recall/poller-ingestion-sink",
+  "tags": [
+    "worker-3",
+    "m4-3"
+  ],
+  "ingested": false
+}

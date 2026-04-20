@@ -1,27 +1,27 @@
-//! The polling loop: read watermark → page through GitHub → emit JSONL →
-//! advance watermark.
+//! The polling loop: read watermark → page through GitHub → dispatch each
+//! normalized issue to an [`IssueSink`] → advance the watermark on success.
 //!
-//! M4-3 will replace the `Sink` with an HTTP POST to `/v1/issues`; that swap
-//! happens here, not in the client.
+//! The loop is sink-agnostic: the choice of `FileSink` vs `HttpSink` (or
+//! `MockSink` for tests) is made one layer up in `main.rs`. See
+//! [`crate::sink`] for the available impls.
 
-use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::client::GithubClient;
-use crate::normalize::{self, NormalizedIssue};
+use crate::normalize;
+use crate::sink::IssueSink;
 use crate::watermark;
 
 /// Configuration for a single `run` invocation.
 ///
-/// `sink` is boxed because the JSONL path (`Path` / stdout) and the future
-/// HTTP POST path will be different concrete types. Hiding it behind a
-/// trait object avoids forcing `run` to be generic over a type that only
-/// M4-3 will instantiate differently.
+/// `sink` is `Arc<dyn IssueSink>` so the caller can keep a clone for
+/// inspection (primarily test sinks like `MockSink`) while still moving
+/// ownership into `PollConfig`. The trait requires `Send + Sync`, so
+/// cloning an `Arc` is cheap and safe.
 #[allow(clippy::module_name_repetitions)] // public name is fixed by the task spec
 pub struct PollConfig {
     pub client: GithubClient,
@@ -30,7 +30,7 @@ pub struct PollConfig {
     pub per_page: u32,
     pub max_pages: u32,
     pub dry_run: bool,
-    pub sink: Box<dyn Sink + Send>,
+    pub sink: Arc<dyn IssueSink>,
 }
 
 /// Statistics returned from a successful `run`. Mainly useful for CLI output
@@ -46,92 +46,17 @@ pub struct PollStats {
     pub highest_updated_at: Option<OffsetDateTime>,
 }
 
-/// A JSONL destination: one call per normalized issue. Impls must be
-/// idempotent w.r.t. re-polling the same issue — the `dedupe_key` on the
-/// normalized payload carries enough info for the M4-2 server to dedupe
-/// server-side.
-pub trait Sink {
-    fn emit(&mut self, issue: &NormalizedIssue) -> anyhow::Result<()>;
-}
-
-/// Sink that writes JSONL to an arbitrary `Write`. Used by the binary to
-/// target either stdout or a file.
-pub struct JsonlSink<W: Write + Send> {
-    inner: W,
-}
-
-impl<W: Write + Send> JsonlSink<W> {
-    pub fn new(inner: W) -> Self {
-        Self { inner }
-    }
-}
-
-impl<W: Write + Send> Sink for JsonlSink<W> {
-    fn emit(&mut self, issue: &NormalizedIssue) -> anyhow::Result<()> {
-        let line = serde_json::to_string(issue)?;
-        self.inner.write_all(line.as_bytes())?;
-        self.inner.write_all(b"\n")?;
-        Ok(())
-    }
-}
-
-/// Convenience: a sink writing to a path, or stdout if `path == "-"`.
-///
-/// Returns a `Box<dyn Sink + Send>` so `PollConfig` can take it directly.
-pub fn sink_from_path(path: &str) -> anyhow::Result<Box<dyn Sink + Send>> {
-    if path == "-" {
-        Ok(Box::new(JsonlSink::new(io::stdout())))
-    } else {
-        let p = Path::new(path);
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let f = OpenOptions::new().create(true).append(true).open(p)?;
-        Ok(Box::new(JsonlSink::new(f)))
-    }
-}
-
-/// Test-only sink that captures emitted issues in memory. Public because
-/// `tests/poll_integration.rs` (an integration test, i.e., separate crate)
-/// needs to see it.
-#[derive(Default, Clone)]
-pub struct CaptureSink {
-    inner: Arc<Mutex<Vec<NormalizedIssue>>>,
-}
-
-impl CaptureSink {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Clone the captured issues out of the sink.
-    pub fn items(&self) -> Vec<NormalizedIssue> {
-        self.inner
-            .lock()
-            .expect("CaptureSink mutex poisoned")
-            .clone()
-    }
-}
-
-impl Sink for CaptureSink {
-    fn emit(&mut self, issue: &NormalizedIssue) -> anyhow::Result<()> {
-        let mut guard = self.inner.lock().expect("CaptureSink mutex poisoned");
-        guard.push(issue.clone());
-        Ok(())
-    }
-}
-
-/// Drive the poll: read watermark, page through GitHub, emit normalized
-/// JSONL, advance the watermark on success.
+/// Drive the poll: read watermark, page through GitHub, hand each
+/// normalized issue to the sink, advance the watermark on success.
 ///
 /// Stops when any of the following holds:
 /// - the server returned an empty page;
 /// - the first entry on a page has `updated_at` older than `since`
 ///   (defensive — shouldn't happen with `sort=updated&direction=asc`);
-/// - `max_pages` has been fetched (in which case we return an error).
-pub async fn run(mut cfg: PollConfig) -> anyhow::Result<PollStats> {
+/// - `max_pages` has been fetched (in which case we return an error);
+/// - the sink returned an error (in which case the watermark is NOT
+///   advanced — a re-run will replay from the last successful tick).
+pub async fn run(cfg: PollConfig) -> anyhow::Result<PollStats> {
     let since = watermark::read(&cfg.watermark_path)?;
     tracing::info!(
         repo = %cfg.repo,
@@ -195,7 +120,7 @@ pub async fn run(mut cfg: PollConfig) -> anyhow::Result<PollStats> {
                             _ => ts,
                         });
                     }
-                    cfg.sink.emit(&norm)?;
+                    cfg.sink.write(&norm).await?;
                     stats.issues_emitted += 1;
                 }
                 None => {

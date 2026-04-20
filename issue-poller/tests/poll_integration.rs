@@ -2,6 +2,7 @@
 //! traffic leaves the process — hitting real GitHub in CI is banned.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use reqwest::Url;
 use serde_json::{json, Value};
@@ -10,7 +11,8 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use issue_poller::client::GithubClient;
-use issue_poller::poll::{self, CaptureSink, PollConfig};
+use issue_poller::poll::{self, PollConfig};
+use issue_poller::sink::{FileSink, MockSink};
 
 fn issue(n: u64, updated: &str, include_pr_marker: bool) -> Value {
     let mut v = json!({
@@ -66,7 +68,7 @@ async fn should_advance_watermark_on_success() {
 
     let dir = tempdir().unwrap();
     let wm = wm_path(&dir);
-    let sink = CaptureSink::new();
+    let sink = MockSink::new();
     let sink_handle = sink.clone();
 
     // per_page=2 matches exactly the number of issues on page 1 so we
@@ -78,7 +80,7 @@ async fn should_advance_watermark_on_success() {
         per_page: 2,
         max_pages: 10,
         dry_run: false,
-        sink: Box::new(sink),
+        sink: Arc::new(sink),
     };
 
     // when
@@ -87,7 +89,7 @@ async fn should_advance_watermark_on_success() {
     // then
     assert_eq!(stats.issues_emitted, 2);
     assert_eq!(stats.pages_fetched, 2);
-    assert_eq!(sink_handle.items().len(), 2);
+    assert_eq!(sink_handle.calls().len(), 2);
     let content = std::fs::read_to_string(&wm).unwrap();
     assert_eq!(content.trim(), "2026-04-19T10:30:00Z");
 }
@@ -116,7 +118,7 @@ async fn should_not_advance_watermark_in_dry_run() {
 
     let dir = tempdir().unwrap();
     let wm = wm_path(&dir);
-    let sink = CaptureSink::new();
+    let sink = MockSink::new();
 
     let cfg = PollConfig {
         client: build_client(&server),
@@ -125,7 +127,7 @@ async fn should_not_advance_watermark_in_dry_run() {
         per_page: 100,
         max_pages: 10,
         dry_run: true,
-        sink: Box::new(sink),
+        sink: Arc::new(sink),
     };
 
     // when
@@ -160,7 +162,7 @@ async fn should_emit_jsonl_to_output_sink() {
     let out_path = dir.path().join("out.jsonl");
     let wm = wm_path(&dir);
 
-    let sink = poll::sink_from_path(out_path.to_str().unwrap()).unwrap();
+    let sink = FileSink::file(out_path.clone()).unwrap();
 
     let cfg = PollConfig {
         client: build_client(&server),
@@ -169,7 +171,7 @@ async fn should_emit_jsonl_to_output_sink() {
         per_page: 100,
         max_pages: 10,
         dry_run: false,
-        sink,
+        sink: Arc::new(sink),
     };
 
     // when
@@ -210,7 +212,7 @@ async fn should_skip_pull_requests() {
 
     let dir = tempdir().unwrap();
     let wm = wm_path(&dir);
-    let sink = CaptureSink::new();
+    let sink = MockSink::new();
     let sink_handle = sink.clone();
 
     let cfg = PollConfig {
@@ -220,7 +222,7 @@ async fn should_skip_pull_requests() {
         per_page: 100,
         max_pages: 10,
         dry_run: false,
-        sink: Box::new(sink),
+        sink: Arc::new(sink),
     };
 
     // when
@@ -229,7 +231,7 @@ async fn should_skip_pull_requests() {
     // then
     assert_eq!(stats.issues_emitted, 1);
     assert_eq!(stats.pull_requests_skipped, 1);
-    let items = sink_handle.items();
+    let items = sink_handle.calls();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].issue_number, 1);
 }

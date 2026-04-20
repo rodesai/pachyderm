@@ -1,17 +1,30 @@
 //! `issue-poller` binary — thin clap-derive wrapper over [`issue_poller::poll::run`].
 //!
-//! Scope (M4-1): poll → normalize → JSONL to stdout / file, with a
-//! file-backed watermark so repeat runs are incremental. M4-3 will swap the
-//! JSONL sink for an HTTP POST to the ingestion service.
+//! Scope (M4-3): poll → normalize → hand each issue to a pluggable sink.
+//! Sinks ship in two flavours (`FILE` for JSONL to stdout / file, `HTTP` for
+//! a POST to the Ingestion Service); the choice is made at argv time via
+//! `--sink` and is then opaque to the poll loop.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use reqwest::Url;
 use tracing_subscriber::EnvFilter;
 
 use issue_poller::client::GithubClient;
 use issue_poller::poll::{self, PollConfig};
+use issue_poller::sink::{FileSink, HttpSink, IssueSink};
+
+/// Which sink the poll loop hands each normalized issue to. `FILE` is the
+/// M4-1 behavior; `HTTP` is M4-3's Ingestion-Service wiring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SinkKind {
+    File,
+    Http,
+}
 
 /// CLI args. `clap`'s `env` feature lets `--token` fall back to the
 /// `GITHUB_TOKEN` environment variable; we never read it from anywhere else.
@@ -53,9 +66,42 @@ struct Args {
     #[arg(long)]
     dry_run: bool,
 
-    /// Where to write the JSONL. `-` means stdout.
+    /// Where each issue goes. `FILE` writes JSONL to `--output`; `HTTP`
+    /// POSTs to `<--ingestion-endpoint>/v1/issues` with bearer auth.
+    #[arg(long, value_enum, default_value_t = SinkKind::File)]
+    sink: SinkKind,
+
+    /// FILE-sink target. `-` (the default) means stdout, any other value
+    /// is a filesystem path opened in create-or-append mode.
     #[arg(long, default_value = "-")]
     output: String,
+
+    /// HTTP-sink base URL (Ingestion Service endpoint). The `/v1/issues`
+    /// path is appended by the sink — pass just scheme + host + port.
+    /// Defaults to the compose stack's published port.
+    #[arg(
+        long = "ingestion-endpoint",
+        env = "RECALL_INGESTION_URL",
+        default_value = "http://localhost:8080"
+    )]
+    ingestion_endpoint: String,
+
+    /// Shared-secret bearer token for the Ingestion Service. Hidden from
+    /// `--help` and from `--help`'s env-values listing to nudge users
+    /// toward setting `RECALL_INGESTION_AUTH_SECRET` once and forgetting
+    /// about it. Required when `--sink HTTP`.
+    #[arg(
+        long = "ingestion-auth-secret",
+        env = "RECALL_INGESTION_AUTH_SECRET",
+        hide = true,
+        hide_env_values = true
+    )]
+    ingestion_auth_secret: Option<String>,
+
+    /// HTTP-sink request timeout in seconds. Covers the whole round-trip
+    /// (connect + body upload + response read).
+    #[arg(long = "http-timeout-secs", default_value_t = 30)]
+    http_timeout_secs: u64,
 }
 
 #[tokio::main]
@@ -76,11 +122,37 @@ async fn main() -> anyhow::Result<()> {
 
     let watermark_path = args
         .watermark
+        .clone()
         .unwrap_or_else(|| default_watermark_path(&args.repo));
 
     let client = GithubClient::new(args.token.clone()).context("build GithubClient")?;
 
-    let sink = poll::sink_from_path(&args.output).context("open output sink")?;
+    let sink: Arc<dyn IssueSink> = match args.sink {
+        SinkKind::File => {
+            let file_sink = FileSink::from_cli(&args.output).context("open output sink")?;
+            Arc::new(file_sink)
+        }
+        SinkKind::Http => {
+            let secret = args.ingestion_auth_secret.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--sink HTTP requires --ingestion-auth-secret (or the \
+                     RECALL_INGESTION_AUTH_SECRET env var)"
+                )
+            })?;
+            let endpoint = Url::parse(&args.ingestion_endpoint).with_context(|| {
+                format!(
+                    "--ingestion-endpoint is not a valid URL: {}",
+                    args.ingestion_endpoint
+                )
+            })?;
+            let http_sink = HttpSink::new(
+                endpoint,
+                secret,
+                Duration::from_secs(args.http_timeout_secs),
+            );
+            Arc::new(http_sink)
+        }
+    };
 
     let cfg = PollConfig {
         client,

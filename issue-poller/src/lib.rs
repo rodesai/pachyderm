@@ -6,14 +6,16 @@
 //! - [`client`] — thin `reqwest` wrapper around the GitHub REST issues endpoint.
 //! - [`normalize`] — raw GitHub issue JSON to our canonical shape.
 //! - [`watermark`] — file-backed `since` timestamp for incremental polling.
+//! - [`sink`] — pluggable per-issue destination (`FileSink` for JSONL to disk /
+//!   stdout, `HttpSink` for POST to the Ingestion Service, `MockSink` for tests).
 //! - [`poll`] — the polling loop that ties the above together.
 //!
-//! The binary in `main.rs` is a thin clap-derive CLI over [`poll::run`]. Task
-//! M4-3 will swap the JSONL output sink for an HTTP POST to the ingestion
-//! service; that swap happens in `poll` via the `Sink` trait here — nothing in
-//! this crate embeds the GitHub-to-ingestion wire directly.
+//! The binary in `main.rs` is a thin clap-derive CLI over [`poll::run`]. The
+//! M4-3 wiring lets the caller select the sink at argv time; the poll loop
+//! itself is unaware of which concrete sink it's driving.
 
 pub mod client;
 pub mod normalize;
 pub mod poll;
+pub mod sink;
 pub mod watermark;
