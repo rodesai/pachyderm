@@ -13,6 +13,7 @@
 pub mod chunking;
 pub mod collector_source;
 pub mod config;
+pub mod ddb_schema;
 pub mod proto;
 pub mod runner;
 pub mod vector_client;
@@ -21,6 +22,7 @@ pub mod writer;
 pub use chunking::{default_bundle, ChunkerBundle};
 pub use collector_source::{CollectorSource, CollectorSourceConfig};
 pub use config::ConsumerConfig;
+pub use ddb_schema::{ensure_tables, SchemaError, SessionsTableSchema, COMMIT_SHA_NONE};
 pub use proto::{EntryPayload, IngestMetadata};
 pub use runner::{run_forever, run_one_iteration, BatchSource, RunError};
 pub use vector_client::{HttpVectorClient, MockVectorClient, Vector, VectorClient, VectorError};

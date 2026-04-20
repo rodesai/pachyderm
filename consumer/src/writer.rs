@@ -1,8 +1,8 @@
-//! Writer — S3 `put_object` + chunk+embed + vector upsert + DDB `put_item`
+//! Writer — S3 `put_object` + chunk+embed + vector upsert + DDB fan-out
 //! for one processed [`Entry`].
 //!
-//! M2-3 scope: adds steps 2 and 3 of `PLAN.md` §3.5's pseudocode on top of the
-//! M1-5 slice. The per-entry order is:
+//! M2-4 scope: adds the `commit_to_sessions` GSI fan-out on top of the M2-3
+//! slice. The per-entry order is:
 //!
 //! - **S3 `put_object`** — raw document → `recall-raw` bucket (immutable,
 //!   content-addressed). Unchanged from M1-5.
@@ -13,10 +13,18 @@
 //!   per `PLAN.md` §3.8 option (b); falls back to one per chunk (with
 //!   `commit_sha = None`) when the session has no `commit_shas`. Posts to
 //!   `opendata-vector` through the injected [`VectorClient`](crate::vector_client::VectorClient).
-//! - **DDB `put_item`** — same minimal session row as M1-5 (`session_id`,
-//!   `repo`, `s3_prefix`, `commit_shas`, `started_at`, `finished_at`, `tags`).
-//!   The per-document `vector_ids` list is deferred to M2-5 alongside
-//!   `last_ingest_sequence`.
+//! - **DDB `TransactWriteItems`** — one row per `(session_id, commit_sha)`
+//!   pair in the `recall_sessions` table per `PLAN.md` §3.5 (Option C
+//!   single-table pattern, picked in M2-4). The GSI `commit_to_sessions`
+//!   (PK `commit_sha`, SK `started_at`, projection INCLUDE `session_id`,
+//!   `repo`) is materialized at startup by
+//!   [`crate::ddb_schema::ensure_tables`]. Sessions with zero commits get
+//!   a single row with `commit_sha = "__NONE__"`
+//!   ([`crate::ddb_schema::COMMIT_SHA_NONE`]) so the M3-3 commit-branch
+//!   query path is well-defined. All fan-out rows for one session land in
+//!   a single `TransactWriteItems` call so retries never observe a partial
+//!   fan-out. DDB caps transactions at 100 items; sessions with more commits
+//!   surface as [`WriteError::TooManyCommits`].
 //!
 //! Any failure in steps 1–4 aborts the entry without an ack, so a retry
 //! re-reads the same entry. This keeps the leaky-orphan tradeoff from M1-5
@@ -37,7 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use thiserror::Error;
@@ -48,7 +56,14 @@ use recall_embed::{EmbedError, Embedder};
 use recall_schema::SessionMetadata;
 
 use crate::chunking::ChunkerBundle;
+use crate::ddb_schema::{self, COMMIT_SHA_NONE};
 use crate::vector_client::{Vector, VectorClient, VectorError};
+
+/// `DynamoDB` hard cap on items per `TransactWriteItems` call. A session
+/// that fans out to more than this many `(session_id, commit_sha)` rows is
+/// truly exotic and we error out cleanly rather than silently split the
+/// transaction.
+pub const MAX_FAN_OUT_PER_SESSION: usize = 100;
 
 /// Errors the writer can surface.
 #[derive(Debug, Error)]
@@ -75,6 +90,19 @@ pub enum WriteError {
         session_id: String,
         #[source]
         source: anyhow::Error,
+    },
+    /// The session references more `commit_shas` than fit in a single
+    /// `TransactWriteItems` call (DDB caps at 100 items). Bailing out
+    /// instead of splitting keeps the atomicity guarantee — a partial
+    /// fan-out would let a retry double-write the first batch.
+    #[error(
+        "session {session_id} has {commit_count} commit_shas; DynamoDB TransactWriteItems \
+caps at {max} items per call"
+    )]
+    TooManyCommits {
+        session_id: String,
+        commit_count: usize,
+        max: usize,
     },
 }
 
@@ -237,6 +265,13 @@ impl Writer {
             .build();
         let ddb = aws_sdk_dynamodb::Client::from_conf(ddb_cfg);
 
+        // M2-4: idempotent table + GSI creation at startup. DDB-Local
+        // has no separate init container and real DDB tolerates the same
+        // pattern via ResourceInUseException handling in ensure_tables.
+        ddb_schema::ensure_tables(&ddb, &ddb_sessions_table)
+            .await
+            .map_err(|e| anyhow::anyhow!("ensure_tables failed for {ddb_sessions_table}: {e}"))?;
+
         Ok(Self {
             s3,
             s3_raw_bucket,
@@ -395,55 +430,24 @@ impl EntryWriter for Writer {
                 .map_err(WriteError::Vector)?;
         }
 
-        // Step 4 — DDB put_item. Minimal row per M1-5 spec:
-        // session_id, repo, s3_prefix, commit_shas, started_at, finished_at, tags.
-        let mut item = std::collections::HashMap::new();
-        item.insert(
-            "session_id".to_string(),
-            AttributeValue::S(sm.session_id.clone()),
-        );
-        item.insert("repo".to_string(), AttributeValue::S(sm.repo.clone()));
-        item.insert(
-            "s3_prefix".to_string(),
-            AttributeValue::S(entry.s3_prefix()),
-        );
-        // DDB string-sets reject empty sets — represent `commit_shas` as a
-        // list for consistency regardless of length. Query-service reads
-        // the list form; GSI on `commit_sha` is M2-4 and will fan out
-        // separately.
-        item.insert(
-            "commit_shas".to_string(),
-            AttributeValue::L(
-                sm.commit_shas
-                    .iter()
-                    .map(|c| AttributeValue::S(c.clone()))
-                    .collect(),
-            ),
-        );
-        item.insert(
-            "started_at".to_string(),
-            AttributeValue::S(sm.started_at.clone()),
-        );
-        if let Some(ref finished) = sm.finished_at {
-            item.insert(
-                "finished_at".to_string(),
-                AttributeValue::S(finished.clone()),
-            );
-        }
-        item.insert(
-            "tags".to_string(),
-            AttributeValue::L(
-                sm.tags
-                    .iter()
-                    .map(|t| AttributeValue::S(t.clone()))
-                    .collect(),
-            ),
-        );
-
+        // Step 4 — DDB TransactWriteItems fan-out (M2-4, PLAN.md §3.5
+        // Option C). One row per (session_id, commit_sha) pair feeds the
+        // `commit_to_sessions` GSI; empty commit_shas collapses to a
+        // single row with COMMIT_SHA_NONE.
+        let vector_ids: Vec<String> = vectors.iter().map(|v| v.id.clone()).collect();
+        let items = build_fan_out_items(entry, &vector_ids)?;
+        let transact_items: Vec<TransactWriteItem> = items
+            .into_iter()
+            .map(|item| build_transact_put(&self.ddb_sessions_table, item))
+            .collect::<Result<_, _>>()
+            .map_err(|e| WriteError::Ddb {
+                table: self.ddb_sessions_table.clone(),
+                session_id: sm.session_id.clone(),
+                source: e,
+            })?;
         self.ddb
-            .put_item()
-            .table_name(&self.ddb_sessions_table)
-            .set_item(Some(item))
+            .transact_write_items()
+            .set_transact_items(Some(transact_items))
             .send()
             .await
             .map_err(|e| WriteError::Ddb {
@@ -454,6 +458,116 @@ impl EntryWriter for Writer {
 
         Ok(())
     }
+}
+
+/// Build the list of DDB items to put for one entry's fan-out.
+///
+/// One item per `(session_id, commit_sha)` pair; sessions with no
+/// `commit_shas` collapse to a single item whose `commit_sha` attribute
+/// is [`COMMIT_SHA_NONE`] so the M3-3 commit-branch query path always
+/// has exactly one row per session to index against.
+///
+/// Errors with [`WriteError::TooManyCommits`] if the session references
+/// more commits than can fit in a single `TransactWriteItems` call (DDB
+/// caps at [`MAX_FAN_OUT_PER_SESSION`]).
+pub(crate) fn build_fan_out_items(
+    entry: &Entry,
+    vector_ids: &[String],
+) -> Result<Vec<std::collections::HashMap<String, AttributeValue>>, WriteError> {
+    let sm = &entry.session_metadata;
+
+    let commit_keys: Vec<String> = if sm.commit_shas.is_empty() {
+        vec![COMMIT_SHA_NONE.to_string()]
+    } else {
+        sm.commit_shas.clone()
+    };
+
+    if commit_keys.len() > MAX_FAN_OUT_PER_SESSION {
+        return Err(WriteError::TooManyCommits {
+            session_id: sm.session_id.clone(),
+            commit_count: commit_keys.len(),
+            max: MAX_FAN_OUT_PER_SESSION,
+        });
+    }
+
+    let items = commit_keys
+        .into_iter()
+        .map(|commit_sha| build_session_commit_item(entry, &commit_sha, vector_ids))
+        .collect();
+    Ok(items)
+}
+
+/// Build one DDB item for a single `(session_id, commit_sha)` pair.
+fn build_session_commit_item(
+    entry: &Entry,
+    commit_sha: &str,
+    vector_ids: &[String],
+) -> std::collections::HashMap<String, AttributeValue> {
+    let sm = &entry.session_metadata;
+    let mut item = std::collections::HashMap::new();
+    item.insert(
+        "session_id".to_string(),
+        AttributeValue::S(sm.session_id.clone()),
+    );
+    item.insert(
+        "commit_sha".to_string(),
+        AttributeValue::S(commit_sha.to_string()),
+    );
+    item.insert("repo".to_string(), AttributeValue::S(sm.repo.clone()));
+    item.insert(
+        "s3_prefix".to_string(),
+        AttributeValue::S(entry.s3_prefix()),
+    );
+    // started_at is the GSI sort key and must be present on every fan-out
+    // row so the commit→sessions lookup can order by session start time.
+    item.insert(
+        "started_at".to_string(),
+        AttributeValue::S(sm.started_at.clone()),
+    );
+    if let Some(ref finished) = sm.finished_at {
+        item.insert(
+            "finished_at".to_string(),
+            AttributeValue::S(finished.clone()),
+        );
+    }
+    item.insert(
+        "tags".to_string(),
+        AttributeValue::L(
+            sm.tags
+                .iter()
+                .map(|t| AttributeValue::S(t.clone()))
+                .collect(),
+        ),
+    );
+    // Denormalized per PLAN.md §3.8 (b): each fan-out row carries the full
+    // vector_ids list for this document. DDB rejects empty lists for some
+    // operations, but `L` tolerates empty, so short-circuit the attribute
+    // when there are no vectors (e.g. empty body).
+    if !vector_ids.is_empty() {
+        item.insert(
+            "vector_ids".to_string(),
+            AttributeValue::L(
+                vector_ids
+                    .iter()
+                    .map(|v| AttributeValue::S(v.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    item
+}
+
+/// Wrap a per-item attribute map as a `Put` inside a `TransactWriteItem`.
+fn build_transact_put(
+    table: &str,
+    item: std::collections::HashMap<String, AttributeValue>,
+) -> Result<TransactWriteItem, anyhow::Error> {
+    let put = Put::builder()
+        .table_name(table)
+        .set_item(Some(item))
+        .build()
+        .map_err(anyhow::Error::from)?;
+    Ok(TransactWriteItem::builder().put(put).build())
 }
 
 /// In-memory writer for tests. Records every `process_entry` call it sees
@@ -540,6 +654,11 @@ pub struct MockCall {
     /// Vectors passed to `VectorClient::upsert` for this entry (populated
     /// only when a pipeline is wired).
     pub vectors: Vec<Vector>,
+    /// DDB items that would be `transact_write_items`'d as one
+    /// transaction. Populated from [`build_fan_out_items`] so tests can
+    /// assert on the fan-out shape (M2-4). An empty list means the DDB
+    /// step short-circuited (configured failure) or did not run.
+    pub ddb_transact_items: Vec<std::collections::HashMap<String, AttributeValue>>,
 }
 
 impl MockWriter {
@@ -613,6 +732,7 @@ impl EntryWriter for MockWriter {
             did_ddb: false,
             chunks: Vec::new(),
             vectors: Vec::new(),
+            ddb_transact_items: Vec::new(),
         };
 
         // Step 1 — S3.
@@ -770,7 +890,21 @@ impl EntryWriter for MockWriter {
             }
         }
 
-        // Step 4 — DDB.
+        // Step 4 — DDB TransactWriteItems fan-out (M2-4). Build the
+        // fan-out shape BEFORE the fail-ddb check so a TooManyCommits
+        // error surfaces even when the test didn't wire `fail_ddb`.
+        let vector_ids_for_ddb: Vec<String> = call.vectors.iter().map(|v| v.id.clone()).collect();
+        let fan_out = match build_fan_out_items(entry, &vector_ids_for_ddb) {
+            Ok(items) => items,
+            Err(e) => {
+                self.inner
+                    .lock()
+                    .expect("mock lock")
+                    .calls
+                    .push(call.clone());
+                return Err(e);
+            }
+        };
         {
             let inner = self.inner.lock().expect("mock lock");
             if inner.ddb_fail.is_some() {
@@ -787,6 +921,7 @@ impl EntryWriter for MockWriter {
                 });
             }
         }
+        call.ddb_transact_items = fan_out;
         call.did_ddb = true;
 
         self.inner.lock().expect("mock lock").calls.push(call);
@@ -1128,5 +1263,193 @@ mod tests {
             "session_log_chunk"
         );
         assert_eq!(source_type_tag(ChunkSource::Issue), "issue");
+    }
+
+    // ---- M2-4: commit_to_sessions GSI fan-out ----
+
+    fn item_str<'a>(
+        item: &'a std::collections::HashMap<String, AttributeValue>,
+        key: &str,
+    ) -> &'a str {
+        item.get(key).and_then(|v| v.as_s().ok()).map_or_else(
+            || panic!("missing or non-string attribute {key}"),
+            String::as_str,
+        )
+    }
+
+    #[tokio::test]
+    async fn should_fan_out_one_ddb_item_per_commit_sha() {
+        // given — a session linked to 3 commits must produce 3 DDB items,
+        // one per (session_id, commit_sha) pair. The PK/SK shape matches
+        // ddb_schema::SessionsTableSchema (PK=session_id, SK=commit_sha)
+        // so the real TransactWriteItems call lands 3 rows.
+        let mock = MockWriter::new();
+        let sm = meta(
+            "01JSCF3W3RCXMSRKNPMQR4T5VF",
+            &["sha-aaa", "sha-bbb", "sha-ccc"],
+        );
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"payload"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].ddb_transact_items.len(),
+            3,
+            "3 commits → 3 DDB items (one per fan-out row)"
+        );
+        let commit_shas: Vec<&str> = calls[0]
+            .ddb_transact_items
+            .iter()
+            .map(|i| item_str(i, "commit_sha"))
+            .collect();
+        assert_eq!(commit_shas, vec!["sha-aaa", "sha-bbb", "sha-ccc"]);
+        for item in &calls[0].ddb_transact_items {
+            assert_eq!(item_str(item, "session_id"), "01JSCF3W3RCXMSRKNPMQR4T5VF");
+            assert_eq!(item_str(item, "repo"), "rodesai/pachyderm");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_write_sentinel_row_when_session_has_no_commits() {
+        // given — a session with zero commit_shas must still produce one
+        // DDB row so the M3-3 commit-branch query has a stable shape to
+        // index against. The commit_sha attribute is the
+        // ddb_schema::COMMIT_SHA_NONE sentinel.
+        let mock = MockWriter::new();
+        let sm = meta("01JSCF3W3RCXMSRKNPMQR4T5VF", &[]);
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"payload"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls[0].ddb_transact_items.len(), 1);
+        assert_eq!(
+            item_str(&calls[0].ddb_transact_items[0], "commit_sha"),
+            COMMIT_SHA_NONE
+        );
+        assert_eq!(
+            item_str(&calls[0].ddb_transact_items[0], "session_id"),
+            "01JSCF3W3RCXMSRKNPMQR4T5VF"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_include_started_at_for_gsi_indexing() {
+        // given — the commit_to_sessions GSI uses started_at as its sort
+        // key, so every fan-out row must carry that attribute. A row
+        // missing `started_at` would be silently dropped from the index.
+        let mock = MockWriter::new();
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert!(!calls[0].ddb_transact_items.is_empty());
+        for item in &calls[0].ddb_transact_items {
+            assert_eq!(item_str(item, "started_at"), "2026-04-19T22:00:00Z");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_use_transactwriteitems_for_atomicity() {
+        // given — a single MockWriter::process_entry invocation records
+        // the fan-out items as one group on one MockCall. Multiple
+        // process_entry calls would appear as separate MockCalls — the
+        // per-call grouping is the "transacted as a group" invariant
+        // (DDB executes each TransactWriteItems atomically per-call).
+        let mock = MockWriter::new();
+        let sm = meta("01JSCF3W3RCXMSRKNPMQR4T5VF", &["aa", "bb"]);
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"body"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        mock.process_entry(&e).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1, "one process_entry call");
+        assert_eq!(
+            calls[0].ddb_transact_items.len(),
+            2,
+            "both (session, commit) pairs must be in the same transacted group"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reject_session_with_over_100_commit_shas_cleanly() {
+        // given — a session with 101 commit_shas exceeds DDB's
+        // TransactWriteItems cap of 100 items. The writer must fail with
+        // WriteError::TooManyCommits instead of silently splitting the
+        // transaction.
+        let commits: Vec<String> = (0..101).map(|i| format!("sha-{i:04}")).collect();
+        let sm = SessionMetadata {
+            session_id: "01JSCF3W3RCXMSRKNPMQR4T5VF".into(),
+            schema_version: 1,
+            agent: "claude-code".into(),
+            model: "claude-opus-4-7".into(),
+            started_at: "2026-04-19T22:00:00Z".into(),
+            finished_at: None,
+            commit_shas: commits,
+            parent_session_id: None,
+            repo: "rodesai/pachyderm".into(),
+            branch: "main".into(),
+            tags: vec![],
+            ingested: false,
+        };
+        let mock = MockWriter::new();
+        let e = Entry {
+            session_metadata: sm,
+            document_id: "doc0".into(),
+            raw_bytes: Bytes::from_static(b"body"),
+            source_type: "session".into(),
+            chunk_source: ChunkSource::SessionSummary,
+        };
+
+        // when
+        let err = mock.process_entry(&e).await.expect_err("too many commits");
+
+        // then
+        match err {
+            WriteError::TooManyCommits {
+                session_id,
+                commit_count,
+                max,
+            } => {
+                assert_eq!(session_id, "01JSCF3W3RCXMSRKNPMQR4T5VF");
+                assert_eq!(commit_count, 101);
+                assert_eq!(max, MAX_FAN_OUT_PER_SESSION);
+            }
+            other => panic!("expected TooManyCommits, got {other:?}"),
+        }
+        // S3 must have run (fail-fast landed at the DDB step) but DDB
+        // itself must NOT have been attempted.
+        let calls = mock.calls();
+        assert!(calls[0].did_s3);
+        assert!(!calls[0].did_ddb);
     }
 }

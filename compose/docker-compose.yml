@@ -53,6 +53,11 @@ services:
       - "8000:8000"
     networks:
       - recall
+    # NOTE: the `recall_sessions` table + `commit_to_sessions` GSI are
+    # materialized idempotently by the consumer at startup via
+    # `recall_consumer::ddb_schema::ensure_tables` (M2-4). No separate init
+    # container or migration step is required — re-runs are safe thanks to
+    # the `ResourceInUseException` fall-through.
     healthcheck:
       # dynamodb-local has no curl/wget baked in; the image ships a JRE that
       # exposes /dev/tcp via bash, but the simplest portable probe is a TCP
