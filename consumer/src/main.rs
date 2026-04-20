@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use recall_consumer::{
-    default_bundle, run_forever, BatchSource, CollectorSource, CollectorSourceConfig,
-    ConsumerConfig, EntryWriter, HttpVectorClient, VectorClient, Writer,
+    default_bundle, read_last_acked_sequence, run_forever, BatchSource, CollectorSource,
+    CollectorSourceConfig, ConsumerConfig, EntryWriter, HttpVectorClient, VectorClient, Writer,
 };
 use recall_embed::{Embedder, MockEmbedder};
 use tokio_util::sync::CancellationToken;
@@ -61,11 +61,31 @@ async fn main() -> anyhow::Result<()> {
     let chunker = Arc::new(default_bundle());
 
     // Writer — raw → MinIO + chunk/embed → vector upsert → row → DDB.
-    let writer: Arc<dyn EntryWriter> = Arc::new(
-        Writer::from_env(embedder, vector_client, chunker)
-            .await
-            .context("construct Writer from env (MinIO + DDB endpoints)")?,
-    );
+    let writer_concrete = Writer::from_env(embedder, vector_client, chunker)
+        .await
+        .context("construct Writer from env (MinIO + DDB endpoints)")?;
+
+    // M2-5 exactly-once restart: read the last-acked batch sequence off
+    // the `__CHECKPOINT__` sentinel DDB row BEFORE constructing the
+    // CollectorSource, so we can hand the offset to
+    // `Collector::new(Some(seq))`. `None` on first run (checkpoint row
+    // absent) is the cold-start path.
+    let last_acked = read_last_acked_sequence(
+        writer_concrete.ddb_client(),
+        writer_concrete.ddb_sessions_table(),
+    )
+    .await
+    .context("read __CHECKPOINT__ sentinel from DDB")?;
+    if let Some(seq) = last_acked {
+        tracing::info!(
+            last_acked_sequence = seq,
+            "recall-consumer: resuming from DDB checkpoint"
+        );
+    } else {
+        tracing::info!("recall-consumer: no DDB checkpoint (first run)");
+    }
+
+    let writer: Arc<dyn EntryWriter> = Arc::new(writer_concrete);
 
     // Source — `opendata_ingest::Collector` wrapped in a BatchSource.
     // Uses the ingest bucket (NOT the raw bucket) — same split as
@@ -73,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
     let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let source_cfg = CollectorSourceConfig::new(region, cfg.s3_bucket_ingest.clone());
     let source: Arc<dyn BatchSource> = Arc::new(
-        CollectorSource::new(source_cfg)
+        CollectorSource::new(source_cfg, last_acked)
             .await
             .context("construct CollectorSource (opendata_ingest::Collector)")?,
     );

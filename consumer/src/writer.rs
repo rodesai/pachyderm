@@ -1,8 +1,11 @@
 //! Writer — S3 `put_object` + chunk+embed + vector upsert + DDB fan-out
 //! for one processed [`Entry`].
 //!
-//! M2-4 scope: adds the `commit_to_sessions` GSI fan-out on top of the M2-3
-//! slice. The per-entry order is:
+//! M2-5 scope: every fan-out row now carries `last_ingest_sequence`
+//! (the batch's queue sequence), and the same `TransactWriteItems` call
+//! additionally upserts the `__CHECKPOINT__` sentinel row so restart
+//! reads the last-acked sequence in one `GetItem`. See
+//! [`crate::sequence`] for the full rationale. The per-entry order is:
 //!
 //! - **S3 `put_object`** — raw document → `recall-raw` bucket (immutable,
 //!   content-addressed). Unchanged from M1-5.
@@ -27,9 +30,13 @@
 //!   surface as [`WriteError::TooManyCommits`].
 //!
 //! Any failure in steps 1–4 aborts the entry without an ack, so a retry
-//! re-reads the same entry. This keeps the leaky-orphan tradeoff from M1-5
-//! (S3 object / vectors may exist without the DDB row) — M2-5 lands
-//! exactly-once restart and makes the slice safely re-playable.
+//! re-reads the same entry. M2-5 couples the DDB write to the batch's
+//! sequence via the checkpoint sentinel: when restart observes an
+//! advanced `last_ingest_sequence`, it passes that into
+//! `Collector::new(Some(seq))` and the collector skips already-acked
+//! batches. S3 and vector writes may still leak an orphan when DDB
+//! fails mid-entry (same tradeoff M1-5 called out), but the orphan is
+//! now safely re-played instead of becoming a double-write.
 //!
 //! ## Trait seams
 //!
@@ -57,13 +64,16 @@ use recall_schema::SessionMetadata;
 
 use crate::chunking::ChunkerBundle;
 use crate::ddb_schema::{self, COMMIT_SHA_NONE};
+use crate::sequence::{build_checkpoint_put, LAST_INGEST_SEQUENCE_ATTR};
 use crate::vector_client::{Vector, VectorClient, VectorError};
 
-/// `DynamoDB` hard cap on items per `TransactWriteItems` call. A session
-/// that fans out to more than this many `(session_id, commit_sha)` rows is
-/// truly exotic and we error out cleanly rather than silently split the
-/// transaction.
-pub const MAX_FAN_OUT_PER_SESSION: usize = 100;
+/// `DynamoDB` hard cap on items per `TransactWriteItems` call is 100.
+/// One slot is reserved for the M2-5 `__CHECKPOINT__` sentinel row
+/// appended to every transaction (see [`crate::sequence`]), so the
+/// per-entry fan-out caps at 99 `(session_id, commit_sha)` rows — still
+/// an exotic count for a single session in practice. Sessions that
+/// exceed this surface as [`WriteError::TooManyCommits`].
+pub const MAX_FAN_OUT_PER_SESSION: usize = 99;
 
 /// Errors the writer can surface.
 #[derive(Debug, Error)]
@@ -162,9 +172,17 @@ impl Entry {
 /// Writer trait — seam between the runner's `process_batch` and the AWS
 /// SDK calls. Single production impl ([`Writer`]) + a test impl
 /// ([`MockWriter`]).
+///
+/// `sequence` is the batch-level queue sequence from
+/// [`crate::runner::Batch::sequence`] (mirrors upstream's
+/// `CollectedBatch.sequence`). Every DDB fan-out row for this entry is
+/// tagged with that value via `last_ingest_sequence`, and the same
+/// `TransactWriteItems` call advances the `__CHECKPOINT__` sentinel row
+/// ([`crate::sequence::CHECKPOINT_SENTINEL`]) so startup can read it
+/// back in one `GetItem`. See PLAN.md §3.5 "Exactly-once".
 #[async_trait]
 pub trait EntryWriter: Send + Sync {
-    async fn process_entry(&self, entry: &Entry) -> Result<(), WriteError>;
+    async fn process_entry(&self, entry: &Entry, sequence: u64) -> Result<(), WriteError>;
 }
 
 /// Production writer — talks to `MinIO` (via the S3 SDK) + `DynamoDB` Local
@@ -283,6 +301,24 @@ impl Writer {
         })
     }
 
+    /// Borrow the `DynamoDB` client the writer was constructed with.
+    /// Exposed so the binary entrypoint can reuse the same client to
+    /// read the `__CHECKPOINT__` sentinel on startup (M2-5) without
+    /// building a second configured client.
+    #[must_use]
+    pub fn ddb_client(&self) -> &aws_sdk_dynamodb::Client {
+        &self.ddb
+    }
+
+    /// Borrow the sessions-table name the writer was constructed with.
+    /// Pairs with [`Writer::ddb_client`] so startup can call
+    /// [`crate::sequence::read_last_acked_sequence`] against the same
+    /// table the writer will later upsert into.
+    #[must_use]
+    pub fn ddb_sessions_table(&self) -> &str {
+        &self.ddb_sessions_table
+    }
+
     /// Construct a [`Writer`] from pre-built SDK clients plus the embedder /
     /// vector-client / chunker dependencies. Exposed for composition from
     /// callers that already have configured clients (not used by tests —
@@ -370,7 +406,7 @@ fn source_type_tag(source: ChunkSource) -> &'static str {
 
 #[async_trait]
 impl EntryWriter for Writer {
-    async fn process_entry(&self, entry: &Entry) -> Result<(), WriteError> {
+    async fn process_entry(&self, entry: &Entry, sequence: u64) -> Result<(), WriteError> {
         let key = entry.s3_key();
         let sm = &entry.session_metadata;
 
@@ -431,12 +467,16 @@ impl EntryWriter for Writer {
         }
 
         // Step 4 — DDB TransactWriteItems fan-out (M2-4, PLAN.md §3.5
-        // Option C). One row per (session_id, commit_sha) pair feeds the
-        // `commit_to_sessions` GSI; empty commit_shas collapses to a
-        // single row with COMMIT_SHA_NONE.
+        // Option C) + M2-5 checkpoint advance. One row per (session_id,
+        // commit_sha) pair feeds the `commit_to_sessions` GSI; empty
+        // commit_shas collapses to a single row with COMMIT_SHA_NONE.
+        // Every row carries `last_ingest_sequence = sequence` so a
+        // fallback reader can observe the checkpoint from any fan-out
+        // row; the dedicated `__CHECKPOINT__` sentinel row (appended
+        // here) is the canonical read target for startup.
         let vector_ids: Vec<String> = vectors.iter().map(|v| v.id.clone()).collect();
-        let items = build_fan_out_items(entry, &vector_ids)?;
-        let transact_items: Vec<TransactWriteItem> = items
+        let items = build_fan_out_items(entry, &vector_ids, sequence)?;
+        let mut transact_items: Vec<TransactWriteItem> = items
             .into_iter()
             .map(|item| build_transact_put(&self.ddb_sessions_table, item))
             .collect::<Result<_, _>>()
@@ -445,6 +485,21 @@ impl EntryWriter for Writer {
                 session_id: sm.session_id.clone(),
                 source: e,
             })?;
+        // Append the sentinel checkpoint row. Keeping it last makes the
+        // transact_items list read "fan-out then checkpoint" top-to-
+        // bottom, which mirrors the logical "write the rows then stamp
+        // the progress marker" ordering; DDB applies every item in the
+        // transaction atomically so the physical order doesn't matter
+        // for correctness.
+        transact_items.push(
+            build_checkpoint_put(&self.ddb_sessions_table, sequence).map_err(|e| {
+                WriteError::Ddb {
+                    table: self.ddb_sessions_table.clone(),
+                    session_id: sm.session_id.clone(),
+                    source: e,
+                }
+            })?,
+        );
         self.ddb
             .transact_write_items()
             .set_transact_items(Some(transact_items))
@@ -467,12 +522,17 @@ impl EntryWriter for Writer {
 /// is [`COMMIT_SHA_NONE`] so the M3-3 commit-branch query path always
 /// has exactly one row per session to index against.
 ///
+/// Every item carries `last_ingest_sequence = sequence` (M2-5) so any
+/// fan-out row observes the batch's checkpoint.
+///
 /// Errors with [`WriteError::TooManyCommits`] if the session references
 /// more commits than can fit in a single `TransactWriteItems` call (DDB
-/// caps at [`MAX_FAN_OUT_PER_SESSION`]).
+/// caps at 100 items and we reserve one slot for the checkpoint
+/// sentinel — see [`MAX_FAN_OUT_PER_SESSION`]).
 pub(crate) fn build_fan_out_items(
     entry: &Entry,
     vector_ids: &[String],
+    sequence: u64,
 ) -> Result<Vec<std::collections::HashMap<String, AttributeValue>>, WriteError> {
     let sm = &entry.session_metadata;
 
@@ -492,7 +552,7 @@ pub(crate) fn build_fan_out_items(
 
     let items = commit_keys
         .into_iter()
-        .map(|commit_sha| build_session_commit_item(entry, &commit_sha, vector_ids))
+        .map(|commit_sha| build_session_commit_item(entry, &commit_sha, vector_ids, sequence))
         .collect();
     Ok(items)
 }
@@ -502,6 +562,7 @@ fn build_session_commit_item(
     entry: &Entry,
     commit_sha: &str,
     vector_ids: &[String],
+    sequence: u64,
 ) -> std::collections::HashMap<String, AttributeValue> {
     let sm = &entry.session_metadata;
     let mut item = std::collections::HashMap::new();
@@ -554,6 +615,16 @@ fn build_session_commit_item(
             ),
         );
     }
+    // M2-5: tag every fan-out row with the batch sequence. The
+    // dedicated `__CHECKPOINT__` row is the canonical read target at
+    // startup, but keeping the attribute on every row is cheap (one
+    // small Number attribute) and lets a future DDB-dump reader
+    // reconstruct the checkpoint from any session row as a sanity
+    // check.
+    item.insert(
+        LAST_INGEST_SEQUENCE_ATTR.to_string(),
+        AttributeValue::N(sequence.to_string()),
+    );
     item
 }
 
@@ -647,6 +718,12 @@ pub struct MockCall {
     pub did_embed: bool,
     pub did_vector: bool,
     pub did_ddb: bool,
+    /// The batch sequence the runner supplied for this `process_entry`
+    /// call. Recorded so M2-5 tests can assert the runner threads the
+    /// right sequence through to the writer and that every fan-out row
+    /// in `ddb_transact_items` carries the matching
+    /// `last_ingest_sequence`.
+    pub sequence: u64,
     /// Chunks produced for this entry (populated only when a pipeline is
     /// wired; empty on bare mocks). Captured from the chunker's output
     /// so tests can assert on chunk count + source tagging.
@@ -655,9 +732,11 @@ pub struct MockCall {
     /// only when a pipeline is wired).
     pub vectors: Vec<Vector>,
     /// DDB items that would be `transact_write_items`'d as one
-    /// transaction. Populated from [`build_fan_out_items`] so tests can
-    /// assert on the fan-out shape (M2-4). An empty list means the DDB
-    /// step short-circuited (configured failure) or did not run.
+    /// transaction. Populated from [`build_fan_out_items`] plus the
+    /// appended `__CHECKPOINT__` sentinel row (M2-5) so tests can
+    /// assert on both the fan-out shape and the checkpoint attribute.
+    /// An empty list means the DDB step short-circuited (configured
+    /// failure) or did not run.
     pub ddb_transact_items: Vec<std::collections::HashMap<String, AttributeValue>>,
 }
 
@@ -714,7 +793,7 @@ impl MockWriter {
 
 #[async_trait]
 impl EntryWriter for MockWriter {
-    async fn process_entry(&self, entry: &Entry) -> Result<(), WriteError> {
+    async fn process_entry(&self, entry: &Entry, sequence: u64) -> Result<(), WriteError> {
         let s3_key = entry.s3_key();
         let session_id = entry.session_metadata.session_id.clone();
         let document_id = entry.document_id.clone();
@@ -730,6 +809,7 @@ impl EntryWriter for MockWriter {
             did_embed: false,
             did_vector: false,
             did_ddb: false,
+            sequence,
             chunks: Vec::new(),
             vectors: Vec::new(),
             ddb_transact_items: Vec::new(),
@@ -890,11 +970,14 @@ impl EntryWriter for MockWriter {
             }
         }
 
-        // Step 4 — DDB TransactWriteItems fan-out (M2-4). Build the
-        // fan-out shape BEFORE the fail-ddb check so a TooManyCommits
-        // error surfaces even when the test didn't wire `fail_ddb`.
+        // Step 4 — DDB TransactWriteItems fan-out (M2-4) + M2-5
+        // checkpoint. Build the fan-out shape BEFORE the fail-ddb check
+        // so a TooManyCommits error surfaces even when the test didn't
+        // wire `fail_ddb`. The sentinel checkpoint row is appended last
+        // so the recorded `ddb_transact_items` mirrors the exact order
+        // the real writer sends to `transact_write_items`.
         let vector_ids_for_ddb: Vec<String> = call.vectors.iter().map(|v| v.id.clone()).collect();
-        let fan_out = match build_fan_out_items(entry, &vector_ids_for_ddb) {
+        let mut fan_out = match build_fan_out_items(entry, &vector_ids_for_ddb, sequence) {
             Ok(items) => items,
             Err(e) => {
                 self.inner
@@ -905,6 +988,7 @@ impl EntryWriter for MockWriter {
                 return Err(e);
             }
         };
+        fan_out.push(crate::sequence::build_checkpoint_item(sequence));
         {
             let inner = self.inner.lock().expect("mock lock");
             if inner.ddb_fail.is_some() {
@@ -1006,7 +1090,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc1", b"payload");
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
@@ -1023,7 +1107,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc1", b"payload");
 
         // when
-        let err = mock.process_entry(&e).await.expect_err("s3 fails");
+        let err = mock.process_entry(&e, 0).await.expect_err("s3 fails");
 
         // then
         assert!(matches!(err, WriteError::S3 { .. }), "unexpected: {err:?}");
@@ -1040,7 +1124,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc1", b"payload");
 
         // when
-        let err = mock.process_entry(&e).await.expect_err("ddb fails");
+        let err = mock.process_entry(&e, 0).await.expect_err("ddb fails");
 
         // then
         assert!(matches!(err, WriteError::Ddb { .. }), "unexpected: {err:?}");
@@ -1068,7 +1152,7 @@ mod tests {
         e.chunk_source = ChunkSource::SessionLogChunk;
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
@@ -1098,7 +1182,7 @@ mod tests {
         e.chunk_source = ChunkSource::SessionSummary;
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
@@ -1118,7 +1202,7 @@ mod tests {
         // entry() already sets commit_shas to 2 entries ["abc1234", "def5678"].
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let all = vc.all_vectors();
@@ -1146,7 +1230,7 @@ mod tests {
         };
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let all = vc.all_vectors();
@@ -1170,7 +1254,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"summary");
 
         // when
-        let err = mock.process_entry(&e).await.expect_err("vector fails");
+        let err = mock.process_entry(&e, 0).await.expect_err("vector fails");
 
         // then
         assert!(matches!(err, WriteError::Vector(_)), "got {err:?}");
@@ -1197,7 +1281,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
 
         // when
-        let _err = mock.process_entry(&e).await.expect_err("vector fails");
+        let _err = mock.process_entry(&e, 0).await.expect_err("vector fails");
 
         // then
         let call = &mock.calls()[0];
@@ -1215,7 +1299,7 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"payload");
 
         // when
-        let err = mock.process_entry(&e).await.expect_err("ddb fails");
+        let err = mock.process_entry(&e, 0).await.expect_err("ddb fails");
 
         // then
         assert!(matches!(err, WriteError::Ddb { .. }));
@@ -1277,6 +1361,29 @@ mod tests {
         )
     }
 
+    /// Partition the recorded `ddb_transact_items` into fan-out rows
+    /// (keyed on real session/commit pairs) and the appended
+    /// `__CHECKPOINT__` sentinel row. Tests that only care about the
+    /// fan-out shape iterate over the first half; M2-5 tests assert
+    /// directly on the checkpoint half.
+    fn fan_out_rows(
+        items: &[std::collections::HashMap<String, AttributeValue>],
+    ) -> Vec<&std::collections::HashMap<String, AttributeValue>> {
+        items
+            .iter()
+            .filter(|i| item_str(i, "session_id") != crate::sequence::CHECKPOINT_SENTINEL)
+            .collect()
+    }
+
+    fn checkpoint_row(
+        items: &[std::collections::HashMap<String, AttributeValue>],
+    ) -> &std::collections::HashMap<String, AttributeValue> {
+        items
+            .iter()
+            .find(|i| item_str(i, "session_id") == crate::sequence::CHECKPOINT_SENTINEL)
+            .expect("checkpoint row must be appended post-M2-5")
+    }
+
     #[tokio::test]
     async fn should_fan_out_one_ddb_item_per_commit_sha() {
         // given — a session linked to 3 commits must produce 3 DDB items,
@@ -1297,23 +1404,20 @@ mod tests {
         };
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
+        let fan_out = fan_out_rows(&calls[0].ddb_transact_items);
         assert_eq!(
-            calls[0].ddb_transact_items.len(),
+            fan_out.len(),
             3,
-            "3 commits → 3 DDB items (one per fan-out row)"
+            "3 commits → 3 fan-out rows (checkpoint sentinel sits alongside)"
         );
-        let commit_shas: Vec<&str> = calls[0]
-            .ddb_transact_items
-            .iter()
-            .map(|i| item_str(i, "commit_sha"))
-            .collect();
+        let commit_shas: Vec<&str> = fan_out.iter().map(|i| item_str(i, "commit_sha")).collect();
         assert_eq!(commit_shas, vec!["sha-aaa", "sha-bbb", "sha-ccc"]);
-        for item in &calls[0].ddb_transact_items {
+        for item in &fan_out {
             assert_eq!(item_str(item, "session_id"), "01JSCF3W3RCXMSRKNPMQR4T5VF");
             assert_eq!(item_str(item, "repo"), "rodesai/pachyderm");
         }
@@ -1336,17 +1440,15 @@ mod tests {
         };
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
-        assert_eq!(calls[0].ddb_transact_items.len(), 1);
+        let fan_out = fan_out_rows(&calls[0].ddb_transact_items);
+        assert_eq!(fan_out.len(), 1);
+        assert_eq!(item_str(fan_out[0], "commit_sha"), COMMIT_SHA_NONE);
         assert_eq!(
-            item_str(&calls[0].ddb_transact_items[0], "commit_sha"),
-            COMMIT_SHA_NONE
-        );
-        assert_eq!(
-            item_str(&calls[0].ddb_transact_items[0], "session_id"),
+            item_str(fan_out[0], "session_id"),
             "01JSCF3W3RCXMSRKNPMQR4T5VF"
         );
     }
@@ -1360,12 +1462,14 @@ mod tests {
         let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
-        // then
+        // then — the checkpoint sentinel row does NOT carry started_at
+        // (it's not part of the GSI). Assert only over fan-out rows.
         let calls = mock.calls();
-        assert!(!calls[0].ddb_transact_items.is_empty());
-        for item in &calls[0].ddb_transact_items {
+        let fan_out = fan_out_rows(&calls[0].ddb_transact_items);
+        assert!(!fan_out.is_empty());
+        for item in &fan_out {
             assert_eq!(item_str(item, "started_at"), "2026-04-19T22:00:00Z");
         }
     }
@@ -1388,24 +1492,34 @@ mod tests {
         };
 
         // when
-        mock.process_entry(&e).await.expect("ok");
+        mock.process_entry(&e, 0).await.expect("ok");
 
         // then
         let calls = mock.calls();
         assert_eq!(calls.len(), 1, "one process_entry call");
+        let fan_out = fan_out_rows(&calls[0].ddb_transact_items);
         assert_eq!(
-            calls[0].ddb_transact_items.len(),
+            fan_out.len(),
             2,
             "both (session, commit) pairs must be in the same transacted group"
+        );
+        // The checkpoint sentinel is also part of the same transaction,
+        // so the total `ddb_transact_items` count is fan-out + 1.
+        assert_eq!(
+            calls[0].ddb_transact_items.len(),
+            3,
+            "transacted group = fan-out rows + checkpoint sentinel"
         );
     }
 
     #[tokio::test]
     async fn should_reject_session_with_over_100_commit_shas_cleanly() {
         // given — a session with 101 commit_shas exceeds DDB's
-        // TransactWriteItems cap of 100 items. The writer must fail with
-        // WriteError::TooManyCommits instead of silently splitting the
-        // transaction.
+        // TransactWriteItems cap of 100 items (which the consumer
+        // further reserves one slot of for the M2-5 checkpoint row, so
+        // fan-out caps at MAX_FAN_OUT_PER_SESSION = 99). The writer
+        // must fail with WriteError::TooManyCommits instead of
+        // silently splitting the transaction.
         let commits: Vec<String> = (0..101).map(|i| format!("sha-{i:04}")).collect();
         let sm = SessionMetadata {
             session_id: "01JSCF3W3RCXMSRKNPMQR4T5VF".into(),
@@ -1431,7 +1545,10 @@ mod tests {
         };
 
         // when
-        let err = mock.process_entry(&e).await.expect_err("too many commits");
+        let err = mock
+            .process_entry(&e, 0)
+            .await
+            .expect_err("too many commits");
 
         // then
         match err {
@@ -1451,5 +1568,70 @@ mod tests {
         let calls = mock.calls();
         assert!(calls[0].did_s3);
         assert!(!calls[0].did_ddb);
+    }
+
+    // ---- M2-5: last_ingest_sequence + __CHECKPOINT__ sentinel ----
+
+    #[tokio::test]
+    async fn should_write_last_ingest_sequence_in_transact_items() {
+        // given — a single-entry, 2-commit session processed at
+        // sequence 42. Every fan-out row plus the appended sentinel
+        // must carry `last_ingest_sequence = 42` as a DDB Number.
+        let mock = MockWriter::new();
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
+
+        // when
+        mock.process_entry(&e, 42).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sequence, 42);
+        for item in &calls[0].ddb_transact_items {
+            let seq = item
+                .get(crate::sequence::LAST_INGEST_SEQUENCE_ATTR)
+                .and_then(|v| v.as_n().ok())
+                .unwrap_or_else(|| panic!("every row must carry last_ingest_sequence"));
+            assert_eq!(seq, "42", "sequence must match the batch's");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_append_checkpoint_sentinel_row_to_transaction() {
+        // given — M2-5: the per-entry transaction ends with a sentinel
+        // row at (session_id=__CHECKPOINT__, commit_sha=__CHECKPOINT__)
+        // carrying the batch's sequence. That's the canonical read
+        // target for startup's `GetItem`.
+        let mock = MockWriter::new();
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
+
+        // when
+        mock.process_entry(&e, 7).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        let row = checkpoint_row(&calls[0].ddb_transact_items);
+        assert_eq!(item_str(row, "session_id"), "__CHECKPOINT__");
+        assert_eq!(item_str(row, "commit_sha"), "__CHECKPOINT__");
+        assert_eq!(
+            row.get(crate::sequence::LAST_INGEST_SEQUENCE_ATTR)
+                .and_then(|v| v.as_n().ok()),
+            Some(&"7".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn should_record_sequence_on_mock_call() {
+        // given — the MockWriter records the sequence the runner
+        // passed in so runner-level tests can assert the plumbing.
+        let mock = MockWriter::new();
+        let e = entry("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"body");
+
+        // when
+        mock.process_entry(&e, 99).await.expect("ok");
+
+        // then
+        let calls = mock.calls();
+        assert_eq!(calls[0].sequence, 99);
     }
 }

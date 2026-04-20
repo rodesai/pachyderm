@@ -1,9 +1,17 @@
 //! `BatchSource` impl that wraps `opendata_ingest::Collector`.
 //!
-//! M1-5 scope: single production [`BatchSource`] impl. Constructed from
-//! [`CollectorSourceConfig`] (endpoint + bucket + manifest path). Restart
-//! offset is hardcoded to `None` — M2-5 will read
-//! `last_ingest_sequence` from the DDB row for exactly-once restart.
+//! M2-5 scope: [`CollectorSource::new`] takes an
+//! `Option<u64>` restart offset, which the binary entrypoint reads from
+//! the `__CHECKPOINT__` sentinel DDB row via
+//! [`crate::sequence::read_last_acked_sequence`]. `None` is first-run;
+//! `Some(seq)` skips already-acked batches.
+//!
+//! Threading the offset through the constructor (rather than through a
+//! second `initialize`-style trait method) keeps the
+//! [`BatchSource`](crate::runner::BatchSource) trait minimal — mocks
+//! don't have a Collector to rewind and just carry their own scripted
+//! state. The real production path is the only site that needs the
+//! offset, and it already constructs through this entry point.
 //!
 //! The upstream `Collector` takes `&mut self` on both `next_batch` and
 //! `ack`; the [`BatchSource`] trait takes `&self`. We wrap the collector
@@ -80,14 +88,21 @@ impl CollectorSource {
     /// env var, same way `MinIO` is configured for the AWS SDK; upstream
     /// reads via `AmazonS3Builder::from_env`).
     ///
-    /// `last_acked_sequence` is `None` for M1-5 — fresh start per process.
-    /// M2-5 will pipe in the DDB-stored value for exactly-once restart.
+    /// `last_acked_sequence` (M2-5): `None` on first run, `Some(seq)`
+    /// when restarting against a populated DDB. The binary reads the
+    /// value off the `__CHECKPOINT__` sentinel row (see
+    /// [`crate::sequence::read_last_acked_sequence`]) and hands it
+    /// through here. Passed verbatim to upstream's `Collector::new`
+    /// which fast-forwards the manifest cursor.
     ///
     /// # Errors
     /// Surfaces the upstream `opendata_ingest::Error` wrapped in
     /// `anyhow::Error` so the trait's error type stays uniform across
     /// impls.
-    pub async fn new(cfg: CollectorSourceConfig) -> anyhow::Result<Self> {
+    pub async fn new(
+        cfg: CollectorSourceConfig,
+        last_acked_sequence: Option<u64>,
+    ) -> anyhow::Result<Self> {
         let upstream = CollectorConfig {
             object_store: ObjectStoreConfig::Aws(AwsObjectStoreConfig {
                 region: cfg.region,
@@ -98,7 +113,7 @@ impl CollectorSource {
             gc_interval: cfg.gc_interval,
             gc_grace_period: cfg.gc_grace_period,
         };
-        let collector = Collector::new(upstream, None)
+        let collector = Collector::new(upstream, last_acked_sequence)
             .await
             .map_err(|e| anyhow::anyhow!("Collector::new failed: {e}"))?;
         Ok(Self {

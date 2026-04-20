@@ -25,6 +25,23 @@
 //! Fan-out happens at write time in [`crate::writer::Writer::process_entry`]
 //! via `TransactWriteItems` so every item lands atomically per session.
 //!
+//! ## Exactly-once attributes (M2-5)
+//!
+//! Every fan-out row carries `last_ingest_sequence` (DDB Number) —
+//! the batch sequence that wrote the row. The canonical checkpoint
+//! target, however, is a dedicated **sentinel row** at
+//! `(session_id=__CHECKPOINT__, commit_sha=__CHECKPOINT__)` carrying
+//! the same attribute. The consumer reads the sentinel on startup via
+//! [`crate::sequence::read_last_acked_sequence`] and passes the value
+//! to `Collector::initialize(Some(seq))`; see
+//! [`crate::sequence::CHECKPOINT_SENTINEL`] for details.
+//!
+//! No schema change is required — DDB items are schemaless, and both
+//! `last_ingest_sequence` and the sentinel row fit inside the existing
+//! PK/SK shape. The sentinel PK + SK share the
+//! `__DOUBLE_UNDERSCORED__` convention with [`COMMIT_SHA_NONE`] so a
+//! DDB dump can `grep ^__` to find all out-of-band rows in one shot.
+//!
 //! ## Idempotence
 //!
 //! [`ensure_tables`] `CreateTable` on each call. `ResourceInUseException`

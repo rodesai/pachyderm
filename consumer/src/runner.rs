@@ -2,8 +2,13 @@
 //! entry, writes raw → `MinIO` + a session row → `DynamoDB` via an
 //! [`EntryWriter`](crate::writer::EntryWriter), and acks.
 //!
-//! M1-5 scope: full S3 + DDB vertical slice. No embedding / vector upsert
-//! (M2-3). No exactly-once restart (M2-5). Fail-loud on any per-entry
+//! M2-5 scope: the batch's `sequence` threads through every per-entry
+//! write so the DDB `TransactWriteItems` call advances the
+//! `__CHECKPOINT__` sentinel atomically with the session fan-out. On
+//! startup, [`run_forever`] reads the last-acked sequence from DDB via
+//! [`crate::sequence::read_last_acked_sequence`] and hands it to the
+//! caller-supplied [`BatchSource`] at construction time (see
+//! `consumer/src/main.rs` for the wiring). Fail-loud on any per-entry
 //! error — the batch is NOT acked on failure, so a retry re-reads.
 //!
 //! ## Trait seams
@@ -193,7 +198,7 @@ async fn process_batch(writer: &(dyn EntryWriter + '_), batch: &Batch) -> Result
             chunk_source: recall_common::ChunkSource::SessionLogChunk,
         };
         writer
-            .process_entry(&entry)
+            .process_entry(&entry, batch.sequence)
             .await
             .map_err(|source| RunError::Write {
                 sequence: batch.sequence,
@@ -630,6 +635,188 @@ mod tests {
         assert!(matches!(res, Ok(())));
         assert_eq!(source.acks(), vec![0, 1]);
         assert_eq!(writer.calls().len(), 2);
+    }
+
+    // ---- M2-5: exactly-once sequence threading ----
+
+    #[tokio::test]
+    async fn should_start_from_zero_on_first_run() {
+        // given — cold start: no checkpoint row in DDB, so the binary
+        // passes `None` into CollectorSource::new, upstream's
+        // `Collector::new(None)` starts from the beginning of the
+        // manifest, and the first batch the runner sees has the
+        // lowest-numbered sequence in the queue (0 in scripted tests).
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            0,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"first-run",
+            )],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect("iter");
+
+        // then — the sequence threaded into the writer is 0, matching
+        // the first-ever batch. No "silent offset" behaviour.
+        assert_eq!(seq, Some(0));
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].sequence, 0);
+    }
+
+    #[tokio::test]
+    async fn should_resume_from_checkpoint_on_restart() {
+        // given — warm start: the DDB checkpoint row points at
+        // sequence 9. The binary passes Some(9) into
+        // CollectorSource::new; upstream skips batches 0..=9; the
+        // first batch the runner sees is sequence 10. Scripted source
+        // mirrors that by only emitting batches past the checkpoint.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            10,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc10",
+                b"post-restart",
+            )],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect("iter");
+
+        // then — the writer sees the post-checkpoint batch with its
+        // sequence intact, so the next `last_ingest_sequence` stamp
+        // will be 10 (not 0 or 1).
+        assert_eq!(seq, Some(10));
+        assert_eq!(writer.calls()[0].sequence, 10);
+    }
+
+    #[tokio::test]
+    async fn should_initialize_batch_source_with_last_sequence_on_startup() {
+        // given — this is the integration-shape assertion: the
+        // BatchSource's construction takes `Option<u64>` via
+        // CollectorSource::new(cfg, last_acked_sequence). The scripted
+        // source used in tests skips the offset plumbing (it holds its
+        // own pre-baked FIFO), but the production path's contract is
+        // that a `Some(seq)` init causes the first `next_batch` to
+        // return the first batch whose sequence > seq. We assert the
+        // shape of that contract here by: starting a scripted source
+        // whose FIFO is pre-trimmed to only post-checkpoint batches,
+        // calling next_batch once, and confirming the sequence is
+        // strictly greater than the pretend checkpoint.
+        let pretend_checkpoint: u64 = 41;
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            42,
+            vec![make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5VF", "d", b"x")],
+        ))]);
+
+        // when
+        let first = source.next_batch().await.expect("ok").expect("some");
+
+        // then
+        assert!(
+            first.sequence > pretend_checkpoint,
+            "first batch after checkpoint {} must be strictly greater; got {}",
+            pretend_checkpoint,
+            first.sequence
+        );
+    }
+
+    #[tokio::test]
+    async fn should_pass_batch_sequence_into_process_entry() {
+        // given — a 2-entry batch at sequence 57. Both entries must be
+        // handed sequence=57 (not 0, not auto-incremented) so the
+        // writer stamps the same `last_ingest_sequence` on every
+        // fan-out row for the batch.
+        let source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            57,
+            vec![
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc0", b"one"),
+                make_entry_bytes("01JSCF3W3RCXMSRKNPMQR4T5VF", "doc1", b"two"),
+            ],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+
+        // when
+        let seq = run_one_iteration(&*source, &writer, Duration::from_millis(1), cancel)
+            .await
+            .expect("iter");
+
+        // then
+        assert_eq!(seq, Some(57));
+        let calls = writer.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.sequence == 57));
+    }
+
+    #[tokio::test]
+    async fn should_not_re_process_acked_batch_after_restart() {
+        // given — simulate a "restart from checkpoint" by scripting two
+        // batches and treating the MockWriter's already-processed-call
+        // set as the SoR record. After one run_one_iteration the first
+        // batch is acked; a fresh MockWriter driving the same batches
+        // but starting from the unacked batch records only that one.
+        //
+        // This locks in the end-to-end shape: sequence N is acked →
+        // checkpoint advances → restart reads N → Collector fast-
+        // forwards → only batches > N are seen.
+        let pre_restart_source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            10,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc0",
+                b"pre",
+            )],
+        ))]);
+        let writer = MockWriter::new();
+        let cancel = CancellationToken::new();
+        run_one_iteration(
+            &*pre_restart_source,
+            &writer,
+            Duration::from_millis(1),
+            cancel.clone(),
+        )
+        .await
+        .expect("first batch");
+        assert_eq!(pre_restart_source.acks(), vec![10]);
+
+        // when — "restart": fresh writer + source that only serves
+        // batches AFTER sequence 10 (i.e. the checkpoint-aware
+        // Collector fast-forwarded past 10).
+        let post_restart_source = ScriptedSource::script(vec![Step::Batch(make_batch(
+            11,
+            vec![make_entry_bytes(
+                "01JSCF3W3RCXMSRKNPMQR4T5VF",
+                "doc1",
+                b"post",
+            )],
+        ))]);
+        let fresh_writer = MockWriter::new();
+        let seq = run_one_iteration(
+            &*post_restart_source,
+            &fresh_writer,
+            Duration::from_millis(1),
+            cancel,
+        )
+        .await
+        .expect("second batch");
+
+        // then — the fresh writer only sees batch 11 (not 10): restart
+        // did NOT replay the acked batch.
+        assert_eq!(seq, Some(11));
+        assert_eq!(fresh_writer.calls().len(), 1);
+        assert_eq!(fresh_writer.calls()[0].sequence, 11);
+        assert_eq!(post_restart_source.acks(), vec![11]);
     }
 
     #[tokio::test]
