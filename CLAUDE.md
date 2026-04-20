@@ -169,8 +169,17 @@ Do NOT add, in any Phase 1 PR:
 - `infra/` directory
 - `.github/workflows/deploy.yml`
 - Pulumi programs or IaC of any kind
-- AWS SDK / `aws-sdk-*` dependencies
-- Fargate, ECR, RDS, or any cloud-resource wiring
+- AWS cloud wiring — real AWS accounts, IAM roles, real S3 buckets,
+  real DynamoDB tables, ECR, Fargate, RDS, Secrets Manager, or any
+  other resource backed by AWS billing
+- Any code path that requires real cloud credentials at runtime
 
-Those land in Phase 2 behind a separate execution prompt. Reviewers reject
-Phase 1 PRs that touch them.
+AWS SDK **client libraries** (`aws-sdk-s3`, `aws-sdk-dynamodb`,
+`aws-config`) pointed at compose-local MinIO / DynamoDB-Local via
+endpoint-URL overrides **are in scope** — PLAN.md §3.5 and §5.1
+prescribe exactly this shape for the Consumer's S3 puts and DDB row
+writes. The fence is about "no AWS cloud wiring", not "no SDK
+libraries."
+
+Those Phase-2 items land behind a separate execution prompt.
+Reviewers reject Phase 1 PRs that touch them.

@@ -385,7 +385,11 @@ Phase 1. See Phase 2 in §6 for the deferred cloud architecture.
 Two separate RLM loops with explicit handoff. Phase 1 produces a working
 compose-local system; Phase 2 later lifts it into AWS. No cloud work at
 all during Phase 1 — no Pulumi, no GH Actions deploy workflow, no
-`infra/` directory, no AWS SDK dependencies.
+`infra/` directory, no real-AWS resource wiring. AWS SDK **client**
+libraries (`aws-sdk-s3`, `aws-sdk-dynamodb`, `aws-config`) are in scope
+when pointed at compose-local MinIO / DynamoDB-Local via endpoint-URL
+overrides — the Consumer uses them for `s3.put_object` and
+`ddb.put_item` per §3.5 and §5.1. See `CLAUDE.md` for the full fence.
 
 ### Phase 1 — Build on Compose (initial loop)
 
