@@ -3256,6 +3256,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-config",
+ "aws-sdk-dynamodb",
  "axum",
  "axum-test",
  "bytes",

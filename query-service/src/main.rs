@@ -4,7 +4,7 @@ use anyhow::Context;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use query_service::{AppState, AuthState, HttpVectorSearchClient};
+use query_service::{AppState, AuthState, HttpDdbClient, HttpVectorSearchClient};
 use recall_embed::MockEmbedder;
 
 #[tokio::main]
@@ -41,7 +41,14 @@ async fn main() -> anyhow::Result<()> {
     let embedder = Arc::new(MockEmbedder::default_1024());
     let vector_client =
         Arc::new(HttpVectorSearchClient::from_env().context("build vector search client")?);
-    let state = AppState::new(AuthState::new(secret), embedder, vector_client);
+    // M3-3: DDB client for the commit branch. Reads RECALL_DDB_ENDPOINT /
+    // RECALL_DDB_SESSIONS_TABLE from env, aligning with consumer/src/writer.rs.
+    let ddb_client = Arc::new(
+        HttpDdbClient::from_env()
+            .await
+            .context("build ddb sessions client")?,
+    );
+    let state = AppState::new(AuthState::new(secret), embedder, vector_client, ddb_client);
 
     let app = query_service::router_with_state(state);
     axum::serve(listener, app).await.context("axum::serve")?;

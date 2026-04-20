@@ -3,21 +3,30 @@ use std::sync::Arc;
 use axum_test::TestServer;
 use query_service::types::ContextResult;
 use query_service::{
-    router_with_state, AppState, AuthState, HttpVectorSearchClient, MockVectorSearchClient,
-    SearchHit, VectorSearchClient,
+    router_with_state, AppState, AuthState, DdbSessionsClient, HttpVectorSearchClient,
+    MockDdbSessionsClient, MockVectorSearchClient, SearchHit, SessionMatch, VectorSearchClient,
 };
 use recall_embed::{Embedder, MockEmbedder};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Build a test server with a mock embedder + mock vector client. Tests
-/// that want to inspect / seed vector results pass in their own client.
+/// Build a test server with a mock embedder + mock vector client + mock
+/// DDB client. Tests that want to inspect / seed results pass their own
+/// clients in via the fuller builder below.
 fn server_with(vector_client: Arc<dyn VectorSearchClient>) -> TestServer {
+    server_with_clients(vector_client, Arc::new(MockDdbSessionsClient::new()))
+}
+
+fn server_with_clients(
+    vector_client: Arc<dyn VectorSearchClient>,
+    ddb_client: Arc<dyn DdbSessionsClient>,
+) -> TestServer {
     let state = AppState::new(
         AuthState::new("test-secret"),
         Arc::new(MockEmbedder::default_1024()) as Arc<dyn Embedder>,
         vector_client,
+        ddb_client,
     );
     TestServer::new(router_with_state(state)).expect("build TestServer")
 }
@@ -435,6 +444,7 @@ async fn should_return_500_when_embedder_fails() {
         AuthState::new("test-secret"),
         Arc::new(ExplodingEmbedder) as Arc<dyn Embedder>,
         Arc::new(MockVectorSearchClient::new()),
+        Arc::new(MockDdbSessionsClient::new()),
     );
     let server = TestServer::new(router_with_state(state)).expect("build TestServer");
 
@@ -600,4 +610,311 @@ async fn should_return_response_error_on_non_2xx_from_upstream() {
         err,
         query_service::SearchError::Response(msg) if msg.contains("500")
     ));
+}
+
+// ---------------- M3-3 commit-branch tests ----------------
+
+fn session_match(session_id: &str, commits: &[&str]) -> SessionMatch {
+    SessionMatch {
+        session_id: session_id.into(),
+        repo: "rodesai/pachyderm".into(),
+        matched_commits: commits.iter().map(|c| (*c).to_string()).collect(),
+        started_at: "2026-04-19T00:00:00Z".into(),
+        s3_prefix: Some(format!("session/rodesai/pachyderm/{session_id}/")),
+        tags: vec!["worker-1".into()],
+    }
+}
+
+#[tokio::test]
+async fn should_return_empty_commit_results_when_commit_shas_empty() {
+    // given — empty commit_shas in request must skip the DDB branch.
+    let ddb = Arc::new(MockDdbSessionsClient::new());
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb.clone());
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "k": 5
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    response.assert_json(&json!({ "results": [] }));
+    assert!(
+        ddb.calls().is_empty(),
+        "empty commit_shas must short-circuit DDB"
+    );
+}
+
+#[tokio::test]
+async fn should_return_commit_hits_from_ddb_gsi_when_commits_provided() {
+    // given — MockDdbSessionsClient seeded with 2 sessions matching 2
+    // requested commits.
+    let ddb = Arc::new(MockDdbSessionsClient::new().with_sessions(vec![
+        session_match("01JS_A", &["sha-aaa"]),
+        session_match("01JS_B", &["sha-bbb"]),
+    ]));
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "what changed recently?",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa", "sha-bbb"],
+            "k": 10
+        }))
+        .await;
+
+    // then — two commit hits, each with reason="commit".
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for r in results {
+        assert_eq!(r["reason"], "commit");
+    }
+    let ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["source_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"01JS_A"));
+    assert!(ids.contains(&"01JS_B"));
+}
+
+#[tokio::test]
+async fn should_score_sessions_by_commit_coverage() {
+    // given — one session covering 2 of 3 requested commits → ~0.667.
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_sessions(vec![session_match("01JS_COV", &["sha-aaa", "sha-bbb"])]),
+    );
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa", "sha-bbb", "sha-ccc"],
+            "k": 10
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    let score = results[0]["score"].as_f64().unwrap();
+    assert!(
+        (score - 2.0_f64 / 3.0_f64).abs() < 1e-4,
+        "expected 2/3 coverage, got {score}"
+    );
+}
+
+#[tokio::test]
+async fn should_dedupe_sessions_across_commit_hits() {
+    // given — one session linked to two of the requested commits should
+    // appear ONCE in the results, not twice. Coverage 2/2 = 1.0.
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_sessions(vec![session_match("01JS_BOTH", &["sha-aaa", "sha-bbb"])]),
+    );
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa", "sha-bbb"],
+            "k": 10
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "session must appear once despite 2 commit hits"
+    );
+    assert_eq!(results[0]["source_id"], "01JS_BOTH");
+    let score = results[0]["score"].as_f64().unwrap();
+    assert!((score - 1.0).abs() < 1e-4);
+}
+
+#[tokio::test]
+async fn should_filter_commit_hits_by_repo() {
+    // given — one session in rodesai/pachyderm, one in acme/widgets, both
+    // matching the same commit. Request scopes to rodesai/pachyderm only.
+    let other = SessionMatch {
+        repo: "acme/widgets".into(),
+        ..session_match("01JS_OTHER", &["sha-aaa"])
+    };
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_sessions(vec![session_match("01JS_A", &["sha-aaa"]), other]),
+    );
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa"],
+            "k": 10
+        }))
+        .await;
+
+    // then — only the in-repo session is returned.
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["source_id"], "01JS_A");
+}
+
+#[tokio::test]
+async fn should_return_500_when_ddb_query_fails() {
+    // given — DDB mock configured to fail.
+    let ddb = Arc::new(MockDdbSessionsClient::new().fail("simulated DDB outage"));
+    let server = server_with_clients(Arc::new(MockVectorSearchClient::new()), ddb);
+
+    // when — commit_shas must be non-empty so the branch actually runs.
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa"],
+            "k": 5
+        }))
+        .await;
+
+    // then
+    response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let body: Value = response.json();
+    assert_eq!(body["error"], "internal_error");
+}
+
+#[tokio::test]
+async fn should_run_semantic_and_commit_branches_concurrently() {
+    // given — both branches return hits. The handler runs them in parallel
+    // via `tokio::join!` and concatenates; verify BOTH reasons appear in
+    // the response with the expected source_ids.
+    let semantic_hits = vec![SearchHit {
+        id: "doc-sem:0".into(),
+        score: 0.91,
+        attributes: json!({
+            "source_type": "session_summary",
+            "document_id": "01JS_SEM",
+            "commit_sha": "sha-sem",
+            "started_at": "2026-04-19T00:00:00Z",
+        }),
+    }];
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(
+        MockDdbSessionsClient::new()
+            .with_sessions(vec![session_match("01JS_COMMIT", &["sha-aaa"])]),
+    );
+    let server = server_with_clients(vector.clone(), ddb.clone());
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa"],
+            "k": 20
+        }))
+        .await;
+
+    // then — results carry BOTH a vector and a commit hit.
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let reasons: Vec<&str> = results
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"vector"));
+    assert!(reasons.contains(&"commit"));
+    let source_ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["source_id"].as_str().unwrap())
+        .collect();
+    assert!(source_ids.contains(&"01JS_SEM"));
+    assert!(source_ids.contains(&"01JS_COMMIT"));
+
+    // Both mock clients were invoked exactly once.
+    assert_eq!(
+        vector.calls().len(),
+        1,
+        "semantic branch must dispatch once"
+    );
+    assert_eq!(ddb.calls().len(), 1, "commit branch must dispatch once");
+}
+
+#[tokio::test]
+async fn should_truncate_to_k_results() {
+    // given — 3 semantic hits + 3 commit hits = 6 total; k=4 must truncate.
+    let semantic_hits: Vec<SearchHit> = (0..3_i32)
+        .map(|i| SearchHit {
+            id: format!("doc{i}:0"),
+            score: 0.5 + (f32::from(i16::try_from(i).unwrap())) * 0.1,
+            attributes: json!({
+                "source_type": "session_summary",
+                "document_id": format!("01JS_SEM_{i}"),
+                "commit_sha": "sha-x",
+                "started_at": "2026-04-19T00:00:00Z",
+            }),
+        })
+        .collect();
+    let vector = Arc::new(MockVectorSearchClient::new().with_hits(semantic_hits));
+    let ddb = Arc::new(MockDdbSessionsClient::new().with_sessions(vec![
+        session_match("01JS_C1", &["sha-aaa"]),
+        session_match("01JS_C2", &["sha-bbb"]),
+        session_match("01JS_C3", &["sha-ccc"]),
+    ]));
+    let server = server_with_clients(vector, ddb);
+
+    // when
+    let response = server
+        .post("/v1/context")
+        .add_header("authorization", "Bearer test-secret")
+        .json(&json!({
+            "prompt": "x",
+            "repo": "rodesai/pachyderm",
+            "commit_shas": ["sha-aaa", "sha-bbb", "sha-ccc"],
+            "k": 4
+        }))
+        .await;
+
+    // then
+    response.assert_status_ok();
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "must truncate 6 total hits down to k=4");
 }

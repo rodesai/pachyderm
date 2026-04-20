@@ -33,6 +33,11 @@ hyper = { workspace = true }
 subtle = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+# M3-3: commit branch reads from the `recall_sessions` DDB table (base
+# table + `commit_to_sessions` GSI — written by consumer/src/writer.rs).
+# Endpoint URL is injected via env; no cloud creds, same shape as consumer.
+aws-config = { workspace = true }
+aws-sdk-dynamodb = { workspace = true }
 recall-common = { path = "../crates/recall-common" }
 recall-embed = { path = "../crates/recall-embed" }
 
