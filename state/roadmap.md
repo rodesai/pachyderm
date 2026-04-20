@@ -34,12 +34,12 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M2-1 `Embedder` trait + `MockEmbedder` (deterministic hash-based) (§3.5) (owner: worker-2, branch: recall/embedder-mock, merged 2026-04-19 @ 539d585, Orchestrator rebased onto recall_common::Chunk)
 - [x] M2-2 Token-aware chunker + recall-common shared types (§3.5) (owner: worker-3, branch: recall/chunker, merged 2026-04-19 @ 9afb72d)
 - [x] M2-3 Consumer wires embedder + opendata-vector upsert (§3.5) (owner: worker-3, branch: recall/consumer-embed-vector, merged 2026-04-20 @ a8836b1)
-- [ ] M2-4 `commit_to_sessions` GSI + per-commit vector fan-out per §3.8 (§3.5) [depends: M1-5]
+- [>] M2-4 `commit_to_sessions` GSI + per-commit vector fan-out per §3.8 (§3.5) [depends: M1-5] (owner: worker-2, branch: recall/consumer-commit-gsi)
 - [ ] M2-5 Exactly-once: `last_ingest_sequence` on `recall_sessions` + restart path (§3.5) [depends: M1-5]
 
 ## M3 — Query Service + `recall query`
 - [x] M3-1 Query Service skeleton: axum, `POST /v1/context` request/response types (§3.6) (owner: worker-2, branch: recall/query-service-skeleton, merged 2026-04-19 @ 500104d)
-- [ ] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) [depends: M3-1, M2-3]
+- [>] M3-2 Semantic branch: embed prompt + vector search with attribute filters (§3.6) [depends: M3-1, M2-3] (owner: worker-1, branch: recall/query-semantic-branch)
 - [ ] M3-3 Commit branch: `commit_to_sessions` GSI lookup + coverage scoring (§3.6) [depends: M3-1, M2-4]
 - [ ] M3-4 Merge/rerank + truncate to `k` + S3 excerpt decoration (§3.6) [depends: M3-2, M3-3]
 - [ ] M3-5 Secondary endpoints: `GET /v1/sessions/{id}`, `GET /v1/issues/{repo}/{number}` (§3.6) [depends: M3-1, M1-5]
@@ -50,7 +50,7 @@ Dependencies, when present, use the prefix `[depends: M<x>-<y>]`.
 - [x] M4-1a `GithubClient` `Debug` impl redacts `token` (owner: worker-2, branch: recall/github-client-debug-redact, merged 2026-04-19 @ 01bc1a1)
 - [x] M4-2a `POST /v1/issues` endpoint skeleton in Ingestion Service (stub + request types, 501 until M1-3 lands the `Ingestor::ingest` wiring) (§3.4) (owner: worker-3, branch: recall/ingestion-issues-stub, merged 2026-04-19 @ 4266c50)
 - [x] M4-2b `POST /v1/issues` full wiring → `Ingestor::ingest` (§3.4) (owner: worker-2, branch: recall/ingestion-issues-real, merged 2026-04-20 @ 9ff5295)
-- [ ] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b]
+- [>] M4-3 Wire poller → Ingestion Service with `(repo, issue_number, updated_at)` dedupe (§3.3) [depends: M4-1, M4-2b] (owner: worker-3, branch: recall/poller-ingestion-sink)
 
 ## M5 — Dogfood
 - [x] M5-1 `CLAUDE.md` additions: session artifact workflow (init/log/summarize/link-commits) (§3.7) (owner: worker-1, branch: recall/claude-md-session-workflow, merged 2026-04-19 @ 82e82a6)
